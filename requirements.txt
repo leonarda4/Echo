@@ -1,0 +1,4 @@
+mediapipe==0.10.32
+numpy==2.4.2
+opencv-contrib-python==4.13.0.92
+pytest==9.0.2
