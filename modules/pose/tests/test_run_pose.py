@@ -21,6 +21,17 @@ class _FakeCapture:
         self.released = True
 
 
+class _FakeExtractor:
+    def __init__(self, calibrated=True):
+        self._calibrated = calibrated
+
+    def is_calibrated(self):
+        return self._calibrated
+
+    def get_status(self):
+        return "live" if self._calibrated else "calibrating"
+
+
 def test_read_first_frame_with_retry_allows_camera_warmup(monkeypatch):
     frame = np.zeros((4, 4, 3), dtype=np.uint8)
     cap = _FakeCapture(frames=[(False, None), (False, None), (True, frame)])
@@ -59,3 +70,62 @@ def test_open_capture_camera_falls_back_to_avfoundation(monkeypatch):
     assert cap is avfoundation_cap
     assert first_frame is fallback_frame
     assert default_cap.released is True
+
+
+def test_classify_emotion_uses_effort_weight_and_ci():
+    emotion = run_pose._classify_emotion(
+        {
+            "weight": 0.7,
+            "time": 0.4,
+            "space": 0.5,
+            "flow": 0.6,
+            "ci": 0.2,
+        }
+    )
+
+    assert emotion is not None
+    assert emotion["emotion"] == "happiness"
+    assert emotion["confidence"] == emotion["scores"]["happiness"]
+
+
+def test_build_feature_record_includes_emotion_payload():
+    effort = {"weight": 0.7, "ci": 0.2}
+    emotion = {
+        "emotion": "happiness",
+        "confidence": 0.31,
+        "scores": {"happiness": 0.31, "anger": 0.29},
+    }
+
+    record = run_pose._build_feature_record(
+        frame_index=12,
+        timestamp_ms=400,
+        landmarks=[],
+        effort=effort,
+        emotion=emotion,
+        extractor=_FakeExtractor(calibrated=True),
+    )
+
+    assert record["frame_index"] == 12
+    assert record["calibrated"] is True
+    assert record["effort"] == effort
+    assert record["emotion"] == emotion
+
+
+def test_draw_emotion_overlay_modifies_frame_when_emotion_available():
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    emotion = {
+        "emotion": "happiness",
+        "confidence": 0.33,
+        "scores": {
+            "happiness": 0.33,
+            "anger": 0.24,
+            "fear": 0.18,
+            "serenity": 0.15,
+            "sadness": 0.10,
+        },
+    }
+
+    output = run_pose._draw_emotion_overlay(frame.copy(), emotion, _FakeExtractor(calibrated=True))
+
+    assert output.shape == frame.shape
+    assert np.any(output != frame)

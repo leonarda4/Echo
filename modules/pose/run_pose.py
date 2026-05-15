@@ -14,13 +14,13 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Mapping, Optional
 
 import cv2
 import mediapipe as mp
 import numpy as np
 
-from modules.features import LMAExtractor, RAW_SIGNAL_KEYS
+from modules.features import LMAExtractor, RAW_SIGNAL_KEYS, classify_emotion_soft
 
 GRAPH_KEYS = RAW_SIGNAL_KEYS
 GRAPH_LABELS = {
@@ -60,6 +60,18 @@ GRAPH_COLUMNS = 3
 DEFAULT_VIDEO_PATH = Path("data/joy3.mov")
 CAMERA_WARMUP_SECONDS = 2.5
 CAMERA_WARMUP_INTERVAL_SECONDS = 0.05
+EMOTION_BOX_BG = (18, 18, 22)
+EMOTION_BOX_BORDER = (70, 70, 80)
+EMOTION_TEXT = (235, 235, 235)
+EMOTION_SUBTEXT = (185, 185, 190)
+EMOTION_BAR_BG = (55, 55, 60)
+EMOTION_COLORS = {
+    "anger": (80, 90, 255),
+    "fear": (130, 180, 255),
+    "happiness": (90, 220, 255),
+    "sadness": (220, 140, 90),
+    "serenity": (110, 220, 150),
+}
 
 
 @dataclass(frozen=True)
@@ -317,11 +329,167 @@ def _series_bounds(values: list[float]) -> tuple[float, float]:
     return low - padding, high + padding
 
 
+def _classify_emotion(
+    effort: Optional[Mapping[str, float]],
+) -> Optional[dict[str, object]]:
+    if effort is None:
+        return None
+    if "weight" not in effort or "ci" not in effort:
+        return None
+    return classify_emotion_soft(
+        weight=float(effort["weight"]),
+        ci=float(effort["ci"]),
+        all_four=effort,
+    )
+
+
+def _ranked_emotion_scores(
+    emotion_result: Optional[Mapping[str, object]],
+) -> list[tuple[str, float]]:
+    if emotion_result is None:
+        return []
+    raw_scores = emotion_result.get("scores")
+    if not isinstance(raw_scores, Mapping):
+        return []
+    return sorted(
+        (
+            (str(emotion), float(score))
+            for emotion, score in raw_scores.items()
+        ),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+
+
+def _draw_emotion_overlay(
+    frame_bgr: np.ndarray,
+    emotion_result: Optional[Mapping[str, object]],
+    extractor: LMAExtractor,
+) -> np.ndarray:
+    box_width = min(360, max(280, frame_bgr.shape[1] - 32))
+    ranked = _ranked_emotion_scores(emotion_result)
+    box_height = 92 if not ranked else 88 + len(ranked) * 24
+    box_left = max(16, frame_bgr.shape[1] - box_width - 16)
+    box_top = 16
+    box_right = box_left + box_width
+    box_bottom = min(frame_bgr.shape[0] - 16, box_top + box_height)
+
+    overlay = frame_bgr.copy()
+    cv2.rectangle(overlay, (box_left, box_top), (box_right, box_bottom), EMOTION_BOX_BG, -1)
+    cv2.addWeighted(overlay, 0.78, frame_bgr, 0.22, 0.0, frame_bgr)
+    cv2.rectangle(frame_bgr, (box_left, box_top), (box_right, box_bottom), EMOTION_BOX_BORDER, 1)
+
+    cv2.putText(
+        frame_bgr,
+        "Emotion Readout",
+        (box_left + 12, box_top + 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        EMOTION_TEXT,
+        2,
+        cv2.LINE_AA,
+    )
+
+    if not ranked:
+        status_text = "Calibrating movement baseline..." if not extractor.is_calibrated() else "Emotion unavailable"
+        cv2.putText(
+            frame_bgr,
+            status_text,
+            (box_left + 12, box_top + 54),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            EMOTION_SUBTEXT,
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            frame_bgr,
+            extractor.get_status(),
+            (box_left + 12, box_top + 76),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            EMOTION_SUBTEXT,
+            1,
+            cv2.LINE_AA,
+        )
+        return frame_bgr
+
+    top_emotion, top_score = ranked[0]
+    runner_up = ranked[1] if len(ranked) > 1 else None
+    confidence = float(emotion_result.get("confidence", top_score))
+    lead = top_score - runner_up[1] if runner_up is not None else top_score
+
+    cv2.putText(
+        frame_bgr,
+        f"{top_emotion.title()}  conf {confidence:.3f}",
+        (box_left + 12, box_top + 52),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.56,
+        EMOTION_COLORS.get(top_emotion, EMOTION_TEXT),
+        2,
+        cv2.LINE_AA,
+    )
+    runner_up_text = (
+        f"Lead +{lead:.3f} over {runner_up[0].title()}"
+        if runner_up is not None
+        else f"Lead +{lead:.3f}"
+    )
+    cv2.putText(
+        frame_bgr,
+        runner_up_text,
+        (box_left + 12, box_top + 74),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.44,
+        EMOTION_SUBTEXT,
+        1,
+        cv2.LINE_AA,
+    )
+
+    bar_left = box_left + 110
+    bar_right = box_right - 14
+    bar_width = max(40, bar_right - bar_left)
+    for idx, (emotion, score) in enumerate(ranked):
+        baseline_y = box_top + 102 + idx * 24
+        bar_top = baseline_y - 9
+        bar_bottom = baseline_y + 1
+        fill_width = int(bar_width * np.clip(score, 0.0, 1.0))
+        cv2.putText(
+            frame_bgr,
+            emotion.title(),
+            (box_left + 12, baseline_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.43,
+            EMOTION_SUBTEXT,
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.rectangle(frame_bgr, (bar_left, bar_top), (bar_right, bar_bottom), EMOTION_BAR_BG, -1)
+        cv2.rectangle(
+            frame_bgr,
+            (bar_left, bar_top),
+            (bar_left + fill_width, bar_bottom),
+            EMOTION_COLORS.get(emotion, EMOTION_TEXT),
+            -1,
+        )
+        cv2.putText(
+            frame_bgr,
+            f"{score:.3f}",
+            (bar_right - 48, baseline_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.40,
+            EMOTION_TEXT,
+            1,
+            cv2.LINE_AA,
+        )
+    return frame_bgr
+
+
 def _build_feature_record(
     frame_index: int,
     timestamp_ms: int,
     landmarks: list[Landmark],
     effort: Optional[dict[str, float]],
+    emotion: Optional[dict[str, object]],
     extractor: LMAExtractor,
 ) -> dict[str, object]:
     return {
@@ -330,6 +498,7 @@ def _build_feature_record(
         "landmarks_detected": len(landmarks),
         "calibrated": extractor.is_calibrated(),
         "effort": effort,
+        "emotion": emotion,
     }
 
 
@@ -538,9 +707,11 @@ def _compose_output_frame(
     timestamp_ms: int,
     frame_index: int,
     effort: Optional[dict[str, float]],
+    emotion: Optional[dict[str, object]],
     graph_history: dict[str, deque[tuple[int, Optional[float]]]],
     extractor: LMAExtractor,
 ) -> np.ndarray:
+    annotated_frame = _draw_emotion_overlay(annotated_frame, emotion, extractor)
     if not show_graph:
         return annotated_frame
 
@@ -626,9 +797,10 @@ def run(
 
                     landmarks = extract_landmarks_legacy(results)
                     effort = extractor.update(landmarks, frame_idx)
+                    emotion = _classify_emotion(effort)
                     if feature_frames is not None:
                         feature_frames.append(
-                            _build_feature_record(frame_idx, timestamp_ms, landmarks, effort, extractor)
+                            _build_feature_record(frame_idx, timestamp_ms, landmarks, effort, emotion, extractor)
                         )
                     _append_graph_history(graph_history, timestamp_ms, effort)
 
@@ -640,6 +812,7 @@ def run(
                         timestamp_ms,
                         frame_idx,
                         effort,
+                        emotion,
                         graph_history,
                         extractor,
                     )
@@ -685,9 +858,10 @@ def run(
 
                     landmarks = extract_landmarks_tasks(results)
                     effort = extractor.update(landmarks, frame_idx)
+                    emotion = _classify_emotion(effort)
                     if feature_frames is not None:
                         feature_frames.append(
-                            _build_feature_record(frame_idx, timestamp_ms, landmarks, effort, extractor)
+                            _build_feature_record(frame_idx, timestamp_ms, landmarks, effort, emotion, extractor)
                         )
                     _append_graph_history(graph_history, timestamp_ms, effort)
 
@@ -699,6 +873,7 @@ def run(
                         timestamp_ms,
                         frame_idx,
                         effort,
+                        emotion,
                         graph_history,
                         extractor,
                     )
