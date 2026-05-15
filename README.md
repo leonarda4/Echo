@@ -4,7 +4,7 @@ Offline movement analysis prototype built around MediaPipe pose tracking and a f
 
 ## What is here
 
-- `modules/pose/run_pose.py`: runs pose detection on a local video, draws a skeleton overlay, and writes an output video.
+- `modules/pose/run_pose.py`: runs pose detection on a local video or live camera feed, draws a skeleton overlay, optionally writes an output video, and exports timestamped movement features to JSON.
 - `modules/features/extractor.py`: computes normalized `weight`, `time`, `space`, and `flow` signals from pose landmarks.
 - `modules/features/tests/test_extractor.py`: regression tests for the feature extractor.
 
@@ -18,13 +18,44 @@ pip install -r requirements.txt
 
 ## Usage
 
-Run pose overlay on a local video:
+Run pose overlay on a local video and export timestamped features:
 
 ```bash
 python3 -m modules.pose.run_pose --video path/to/video.mov
 ```
 
-Processed output is written under `data/processed/`.
+Use a live camera and keep the graph updating in real time:
+
+```bash
+python3 -m modules.pose.run_pose --camera 0 --graph
+```
+
+At the start of a session, stand still briefly so M2 can detect stillness and collect its baseline before effort values go live.
+
+For video files, processed output is written under `data/processed/`:
+
+- `<video>_pose.mp4`: overlay video
+- `<video>_features.json`: per-frame timestamped effort features
+
+To override the JSON path:
+
+```bash
+python3 -m modules.pose.run_pose --video path/to/video.mov --features-json path/to/features.json
+```
+
+Camera sessions display live by default and do not save files unless you ask for them. To record a live session:
+
+```bash
+python3 -m modules.pose.run_pose --camera 0 --graph --output-video data/processed/camera_pose.mp4
+```
+
+To watch the video with a synchronized live graph and save that graph view into the output video:
+
+```bash
+python3 -m modules.pose.run_pose --video path/to/video.mov --graph
+```
+
+Press `q` or `Esc` in the playback window to stop cleanly. `Ctrl-C` is also handled and will save partial outputs.
 
 The lightweight MediaPipe pose model is kept in the repo and the script can also download it automatically if it is missing.
 

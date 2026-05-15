@@ -1,20 +1,48 @@
 #!/usr/bin/env python3
 """
-Module 1: Offline video -> MediaPipe Pose -> overlay -> display.
+Module 1: Video file or live camera -> MediaPipe Pose -> overlay -> display.
 
 Pipeline:
-read frame -> extract landmarks -> [feature extraction goes here] -> draw overlay -> display
+read frame -> extract landmarks -> effort extraction -> draw overlay -> display
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 
 import cv2
 import mediapipe as mp
+import numpy as np
+
+from modules.features import LMAExtractor
+
+EFFORT_KEYS = ("weight", "time", "space", "flow")
+EFFORT_LABELS = {
+    "weight": "Weight",
+    "time": "Time",
+    "space": "Space",
+    "flow": "Flow",
+}
+EFFORT_COLORS = {
+    "weight": (90, 100, 255),
+    "time": (0, 210, 255),
+    "space": (255, 200, 80),
+    "flow": (120, 220, 110),
+}
+GRAPH_BG = (18, 18, 22)
+GRAPH_GRID = (55, 55, 60)
+GRAPH_TEXT = (235, 235, 235)
+GRAPH_SUBTEXT = (160, 160, 165)
+GRAPH_WINDOW_MS = 8000
+DEFAULT_VIDEO_PATH = Path("data/joy3.mov")
+CAMERA_WARMUP_SECONDS = 2.5
+CAMERA_WARMUP_INTERVAL_SECONDS = 0.05
 
 
 @dataclass(frozen=True)
@@ -23,6 +51,14 @@ class Landmark:
     y: float
     z: float
     visibility: float
+
+
+@dataclass(frozen=True)
+class InputSource:
+    capture_target: int | str
+    label: str
+    file_path: Optional[Path]
+    is_live: bool
 
 
 def _has_legacy_solutions() -> bool:
@@ -43,11 +79,6 @@ def extract_landmarks_tasks(results) -> list[Landmark]:
         return []
     first = results.pose_landmarks[0]
     return [Landmark(lm.x, lm.y, lm.z, lm.visibility) for lm in first]
-
-
-def extract_features(_landmarks: Iterable[Landmark]) -> None:
-    """Placeholder for Module 2: return feature vector or dict."""
-    return None
 
 
 def draw_overlay_legacy(frame_bgr, results, draw_landmarks: bool = True):
@@ -118,125 +149,578 @@ def _default_output_path(video_path: Path) -> Path:
     return out_dir / f"{video_path.stem}_pose.mp4"
 
 
-def run(
-    video_path: Path,
-    draw_landmarks: bool = True,
-    output_path: Optional[Path] = None,
-    display: bool = True,
-) -> None:
-    if not video_path.exists():
-        raise FileNotFoundError(f"Video not found: {video_path}")
+def _default_features_path(video_path: Path) -> Path:
+    out_dir = Path("data/processed")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir / f"{video_path.stem}_features.json"
 
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"Failed to open video: {video_path}")
 
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    wait_ms = int(1000 / fps) if fps and fps > 0 else 1
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
-    out_path = output_path or _default_output_path(video_path)
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(out_path), fourcc, fps if fps and fps > 0 else 30.0, (width, height))
-    if not writer.isOpened():
-        cap.release()
-        raise RuntimeError(f"Failed to open video writer: {out_path}")
-
-    if _has_legacy_solutions():
-        mp_pose = mp.solutions.pose
-
-        with mp_pose.Pose(
-            static_image_mode=False,
-            model_complexity=1,
-            enable_segmentation=False,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5,
-        ) as pose:
-            while True:
-                ok, frame_bgr = cap.read()
-                if not ok:
-                    break
-
-                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                results = pose.process(frame_rgb)
-
-                landmarks = extract_landmarks_legacy(results)
-                _ = extract_features(landmarks)
-
-                annotated = draw_overlay_legacy(frame_bgr, results, draw_landmarks=draw_landmarks)
-                writer.write(annotated)
-                if display:
-                    cv2.imshow("MediaPipe Pose - Module 1", annotated)
-
-                if display:
-                    key = cv2.waitKey(wait_ms) & 0xFF
-                    if key in (27, ord("q")):
-                        break
-    else:
-        from mediapipe.tasks import python as mp_python
-        from mediapipe.tasks.python import vision
-
-        model_path = _ensure_pose_model(Path("modules/pose/models/pose_landmarker_lite.task"))
-        base_options = mp_python.BaseOptions(model_asset_path=str(model_path))
-        options = vision.PoseLandmarkerOptions(
-            base_options=base_options,
-            running_mode=vision.RunningMode.VIDEO,
-            num_poses=1,
+def _resolve_input_source(video_path: Optional[Path], camera_index: Optional[int]) -> InputSource:
+    if camera_index is not None:
+        return InputSource(
+            capture_target=camera_index,
+            label=f"camera:{camera_index}",
+            file_path=None,
+            is_live=True,
         )
 
-        with vision.PoseLandmarker.create_from_options(options) as landmarker:
+    resolved_video_path = video_path or DEFAULT_VIDEO_PATH
+    return InputSource(
+        capture_target=str(resolved_video_path),
+        label=str(resolved_video_path),
+        file_path=resolved_video_path,
+        is_live=False,
+    )
+
+
+def _resolve_output_paths(
+    source: InputSource,
+    output_path: Optional[Path],
+    features_output_path: Optional[Path],
+) -> tuple[Optional[Path], Optional[Path]]:
+    if source.is_live:
+        if output_path is not None and features_output_path is None:
+            features_output_path = output_path.with_name(f"{output_path.stem}_features.json")
+        return output_path, features_output_path
+
+    video_path = source.file_path
+    if video_path is None:
+        raise ValueError("Video source is missing its file path.")
+
+    return (
+        output_path or _default_output_path(video_path),
+        features_output_path or _default_features_path(video_path),
+    )
+
+
+def _camera_backend_candidates() -> list[tuple[str, Optional[int]]]:
+    backends: list[tuple[str, Optional[int]]] = [("default", None)]
+    avfoundation = getattr(cv2, "CAP_AVFOUNDATION", None)
+    if avfoundation is not None:
+        backends.append(("avfoundation", avfoundation))
+    return backends
+
+
+def _read_first_frame_with_retry(
+    cap: cv2.VideoCapture,
+    timeout_seconds: float,
+) -> tuple[bool, Optional[np.ndarray]]:
+    deadline = time.perf_counter() + timeout_seconds
+    while True:
+        ok, frame_bgr = cap.read()
+        if ok and frame_bgr is not None and frame_bgr.size > 0:
+            return True, frame_bgr
+        if time.perf_counter() >= deadline:
+            return False, None
+        time.sleep(CAMERA_WARMUP_INTERVAL_SECONDS)
+
+
+def _open_capture(source: InputSource) -> tuple[cv2.VideoCapture, np.ndarray]:
+    if not source.is_live:
+        cap = cv2.VideoCapture(source.capture_target)
+        if not cap.isOpened():
+            raise RuntimeError(f"Failed to open video: {source.label}")
+        ok, first_frame_bgr = cap.read()
+        if not ok or first_frame_bgr is None or first_frame_bgr.size == 0:
+            cap.release()
+            raise RuntimeError(f"Failed to read first frame from {source.label}")
+        return cap, first_frame_bgr
+
+    attempted_backends: list[str] = []
+    for backend_name, backend_id in _camera_backend_candidates():
+        attempted_backends.append(backend_name)
+        cap = (
+            cv2.VideoCapture(source.capture_target)
+            if backend_id is None
+            else cv2.VideoCapture(source.capture_target, backend_id)
+        )
+        if not cap.isOpened():
+            cap.release()
+            continue
+
+        ok, first_frame_bgr = _read_first_frame_with_retry(cap, CAMERA_WARMUP_SECONDS)
+        if ok and first_frame_bgr is not None:
+            return cap, first_frame_bgr
+        cap.release()
+
+    backends_text = ", ".join(attempted_backends)
+    raise RuntimeError(
+        "Failed to read frames from "
+        f"{source.label}. Tried backends: {backends_text}. "
+        "On macOS, make sure camera access is allowed for Terminal/Python and try --camera 1 if another app is using device 0."
+    )
+
+
+def _timestamp_ms(frame_idx: int, fps: float) -> int:
+    return int((frame_idx / fps) * 1000) if fps and fps > 0 else frame_idx
+
+
+def _next_timestamp_ms(
+    frame_idx: int,
+    fps: float,
+    source: InputSource,
+    started_at: float,
+    last_timestamp_ms: int,
+) -> int:
+    if source.is_live:
+        candidate = int((time.perf_counter() - started_at) * 1000)
+    else:
+        candidate = _timestamp_ms(frame_idx, fps)
+    return max(last_timestamp_ms + 1, candidate)
+
+
+def _graph_panel_width(video_width: int) -> int:
+    return max(420, min(560, video_width // 2))
+
+
+def _build_feature_record(
+    frame_index: int,
+    timestamp_ms: int,
+    landmarks: list[Landmark],
+    effort: Optional[dict[str, float]],
+    extractor: LMAExtractor,
+) -> dict[str, object]:
+    return {
+        "frame_index": frame_index,
+        "timestamp_ms": timestamp_ms,
+        "landmarks_detected": len(landmarks),
+        "calibrated": extractor.is_calibrated(),
+        "effort": effort,
+    }
+
+
+def _write_features_json(
+    features_path: Path,
+    source: InputSource,
+    output_path: Optional[Path],
+    fps: Optional[float],
+    width: int,
+    height: int,
+    calibration_frames: int,
+    frames: list[dict[str, object]],
+) -> None:
+    features_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "input_source": source.label,
+        "input_type": "camera" if source.is_live else "video",
+        "video_path": str(source.file_path) if source.file_path is not None else None,
+        "output_video_path": str(output_path) if output_path is not None else None,
+        "fps": fps if fps and fps > 0 else None,
+        "frame_size": {
+            "width": width,
+            "height": height,
+        },
+        "calibration_frames": calibration_frames,
+        "frames": frames,
+    }
+    with features_path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+
+
+def _append_graph_history(
+    graph_history: dict[str, deque[tuple[int, Optional[float]]]],
+    timestamp_ms: int,
+    effort: Optional[dict[str, float]],
+) -> None:
+    for key in EFFORT_KEYS:
+        value = None if effort is None else float(effort[key])
+        graph_history[key].append((timestamp_ms, value))
+
+    cutoff_ms = max(0, timestamp_ms - GRAPH_WINDOW_MS - 1000)
+    for key in EFFORT_KEYS:
+        while graph_history[key] and graph_history[key][0][0] < cutoff_ms:
+            graph_history[key].popleft()
+
+
+def _draw_graph_panel(
+    height: int,
+    width: int,
+    timestamp_ms: int,
+    frame_index: int,
+    current_effort: Optional[dict[str, float]],
+    graph_history: dict[str, deque[tuple[int, Optional[float]]]],
+    extractor: LMAExtractor,
+) -> np.ndarray:
+    panel = np.full((height, width, 3), GRAPH_BG, dtype=np.uint8)
+    plot_left = 58
+    plot_top = 112
+    plot_right = width - 24
+    plot_bottom = height - 52
+    plot_width = plot_right - plot_left
+    plot_height = plot_bottom - plot_top
+    window_start = max(0, timestamp_ms - GRAPH_WINDOW_MS)
+
+    cv2.putText(panel, "Effort Signals", (20, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.9, GRAPH_TEXT, 2, cv2.LINE_AA)
+    status = extractor.get_status()
+    cv2.putText(
+        panel,
+        f"{timestamp_ms / 1000:.2f}s  Frame {frame_index}  {status}",
+        (20, 62),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        GRAPH_SUBTEXT,
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        panel,
+        f"Window: last {GRAPH_WINDOW_MS / 1000:.0f}s",
+        (20, 84),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        GRAPH_SUBTEXT,
+        1,
+        cv2.LINE_AA,
+    )
+
+    for idx, key in enumerate(EFFORT_KEYS):
+        col = idx % 2
+        row = idx // 2
+        x = 20 + col * 180
+        y = 100 + row * 26
+        cv2.line(panel, (x, y), (x + 20, y), EFFORT_COLORS[key], 3, cv2.LINE_AA)
+        value_text = "--" if current_effort is None else f"{current_effort[key]:.2f}"
+        cv2.putText(
+            panel,
+            f"{EFFORT_LABELS[key]} {value_text}",
+            (x + 28, y + 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            GRAPH_TEXT,
+            1,
+            cv2.LINE_AA,
+        )
+
+    for tick in range(5):
+        value = tick / 4
+        y = plot_bottom - int(plot_height * value)
+        cv2.line(panel, (plot_left, y), (plot_right, y), GRAPH_GRID, 1, cv2.LINE_AA)
+        cv2.putText(
+            panel,
+            f"{value:.2f}",
+            (10, y + 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            GRAPH_SUBTEXT,
+            1,
+            cv2.LINE_AA,
+        )
+
+    cv2.rectangle(panel, (plot_left, plot_top), (plot_right, plot_bottom), GRAPH_GRID, 1)
+    cv2.line(panel, (plot_right, plot_top), (plot_right, plot_bottom), (95, 95, 100), 1, cv2.LINE_AA)
+
+    for key in EFFORT_KEYS:
+        points = []
+        for ts, value in graph_history[key]:
+            if value is None or ts < window_start:
+                continue
+            x = plot_left + int(((ts - window_start) / max(1, GRAPH_WINDOW_MS)) * plot_width)
+            y = plot_bottom - int(np.clip(value, 0.0, 1.0) * plot_height)
+            points.append((x, y))
+
+        if len(points) >= 2:
+            polyline = np.array(points, dtype=np.int32).reshape((-1, 1, 2))
+            cv2.polylines(panel, [polyline], False, EFFORT_COLORS[key], 2, cv2.LINE_AA)
+
+        if points:
+            cv2.circle(panel, points[-1], 4, EFFORT_COLORS[key], -1, cv2.LINE_AA)
+
+    cv2.putText(
+        panel,
+        "0",
+        (plot_left - 5, plot_bottom + 22),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        GRAPH_SUBTEXT,
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        panel,
+        f"-{GRAPH_WINDOW_MS / 1000:.0f}s",
+        (plot_left, plot_bottom + 22),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        GRAPH_SUBTEXT,
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        panel,
+        "now",
+        (plot_right - 28, plot_bottom + 22),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        GRAPH_SUBTEXT,
+        1,
+        cv2.LINE_AA,
+    )
+    return panel
+
+
+def _compose_output_frame(
+    annotated_frame: np.ndarray,
+    show_graph: bool,
+    graph_width: int,
+    timestamp_ms: int,
+    frame_index: int,
+    effort: Optional[dict[str, float]],
+    graph_history: dict[str, deque[tuple[int, Optional[float]]]],
+    extractor: LMAExtractor,
+) -> np.ndarray:
+    if not show_graph:
+        return annotated_frame
+
+    graph_panel = _draw_graph_panel(
+        annotated_frame.shape[0],
+        graph_width,
+        timestamp_ms,
+        frame_index,
+        effort,
+        graph_history,
+        extractor,
+    )
+    return cv2.hconcat([annotated_frame, graph_panel])
+
+
+def run(
+    video_path: Optional[Path] = None,
+    camera_index: Optional[int] = None,
+    draw_landmarks: bool = True,
+    output_path: Optional[Path] = None,
+    features_output_path: Optional[Path] = None,
+    show_graph: bool = False,
+    display: bool = True,
+) -> None:
+    source = _resolve_input_source(video_path, camera_index)
+    if source.file_path is not None and not source.file_path.exists():
+        raise FileNotFoundError(f"Video not found: {source.file_path}")
+
+    cap, first_frame_bgr = _open_capture(source)
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    effective_fps = fps if fps and fps > 0 else 30.0
+    wait_ms = 1 if source.is_live else int(1000 / effective_fps)
+    height, width = first_frame_bgr.shape[:2]
+    graph_width = _graph_panel_width(width) if show_graph else 0
+
+    out_path, features_path = _resolve_output_paths(source, output_path, features_output_path)
+    writer = None
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(
+            str(out_path),
+            fourcc,
+            effective_fps,
+            (width + graph_width, height),
+        )
+        if not writer.isOpened():
+            cap.release()
+            raise RuntimeError(f"Failed to open video writer: {out_path}")
+
+    extractor = LMAExtractor(frame_width=width, frame_height=height)
+    feature_frames: Optional[list[dict[str, object]]] = [] if features_path is not None else None
+    graph_history = {key: deque() for key in EFFORT_KEYS}
+    interrupted = False
+    started_at = time.perf_counter()
+    last_timestamp_ms = -1
+
+    try:
+        if _has_legacy_solutions():
+            mp_pose = mp.solutions.pose
             frame_idx = 0
-            while True:
-                ok, frame_bgr = cap.read()
-                if not ok:
-                    break
+            frame_bgr = first_frame_bgr
 
-                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-                timestamp_ms = int((frame_idx / fps) * 1000) if fps and fps > 0 else frame_idx
-                results = landmarker.detect_for_video(mp_image, timestamp_ms)
+            with mp_pose.Pose(
+                static_image_mode=False,
+                model_complexity=1,
+                enable_segmentation=False,
+                min_detection_confidence=0.5,
+                min_tracking_confidence=0.5,
+            ) as pose:
+                while True:
+                    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                    results = pose.process(frame_rgb)
+                    timestamp_ms = _next_timestamp_ms(
+                        frame_idx,
+                        effective_fps,
+                        source,
+                        started_at,
+                        last_timestamp_ms,
+                    )
+                    last_timestamp_ms = timestamp_ms
 
-                landmarks = extract_landmarks_tasks(results)
-                _ = extract_features(landmarks)
+                    landmarks = extract_landmarks_legacy(results)
+                    effort = extractor.update(landmarks, frame_idx)
+                    if feature_frames is not None:
+                        feature_frames.append(
+                            _build_feature_record(frame_idx, timestamp_ms, landmarks, effort, extractor)
+                        )
+                    _append_graph_history(graph_history, timestamp_ms, effort)
 
-                annotated = draw_overlay_tasks(frame_bgr, results, draw_landmarks=draw_landmarks)
-                writer.write(annotated)
-                if display:
-                    cv2.imshow("MediaPipe Pose - Module 1", annotated)
+                    annotated = draw_overlay_legacy(frame_bgr, results, draw_landmarks=draw_landmarks)
+                    output_frame = _compose_output_frame(
+                        annotated,
+                        show_graph,
+                        graph_width,
+                        timestamp_ms,
+                        frame_idx,
+                        effort,
+                        graph_history,
+                        extractor,
+                    )
+                    if writer is not None:
+                        writer.write(output_frame)
+                    if display:
+                        cv2.imshow("MediaPipe Pose - Module 1", output_frame)
+                        key = cv2.waitKey(wait_ms) & 0xFF
+                        if key in (27, ord("q")):
+                            break
 
-                if display:
-                    key = cv2.waitKey(wait_ms) & 0xFF
-                    if key in (27, ord("q")):
+                    frame_idx += 1
+                    ok, frame_bgr = cap.read()
+                    if not ok:
                         break
+        else:
+            from mediapipe.tasks import python as mp_python
+            from mediapipe.tasks.python import vision
 
-                frame_idx += 1
+            model_path = _ensure_pose_model(Path("modules/pose/models/pose_landmarker_lite.task"))
+            base_options = mp_python.BaseOptions(model_asset_path=str(model_path))
+            options = vision.PoseLandmarkerOptions(
+                base_options=base_options,
+                running_mode=vision.RunningMode.VIDEO,
+                num_poses=1,
+            )
 
-    cap.release()
-    writer.release()
-    if display:
-        cv2.destroyAllWindows()
+            with vision.PoseLandmarker.create_from_options(options) as landmarker:
+                frame_idx = 0
+                frame_bgr = first_frame_bgr
+                while True:
+                    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
+                    timestamp_ms = _next_timestamp_ms(
+                        frame_idx,
+                        effective_fps,
+                        source,
+                        started_at,
+                        last_timestamp_ms,
+                    )
+                    last_timestamp_ms = timestamp_ms
+                    results = landmarker.detect_for_video(mp_image, timestamp_ms)
+
+                    landmarks = extract_landmarks_tasks(results)
+                    effort = extractor.update(landmarks, frame_idx)
+                    if feature_frames is not None:
+                        feature_frames.append(
+                            _build_feature_record(frame_idx, timestamp_ms, landmarks, effort, extractor)
+                        )
+                    _append_graph_history(graph_history, timestamp_ms, effort)
+
+                    annotated = draw_overlay_tasks(frame_bgr, results, draw_landmarks=draw_landmarks)
+                    output_frame = _compose_output_frame(
+                        annotated,
+                        show_graph,
+                        graph_width,
+                        timestamp_ms,
+                        frame_idx,
+                        effort,
+                        graph_history,
+                        extractor,
+                    )
+                    if writer is not None:
+                        writer.write(output_frame)
+                    if display:
+                        cv2.imshow("MediaPipe Pose - Module 1", output_frame)
+                        key = cv2.waitKey(wait_ms) & 0xFF
+                        if key in (27, ord("q")):
+                            break
+
+                    frame_idx += 1
+                    ok, frame_bgr = cap.read()
+                    if not ok:
+                        break
+    except KeyboardInterrupt:
+        interrupted = True
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.release()
+        if features_path is not None and feature_frames is not None:
+            _write_features_json(
+                features_path,
+                source,
+                out_path,
+                fps if fps and fps > 0 else None,
+                width,
+                height,
+                extractor.calibration_frames,
+                feature_frames,
+            )
+        if display:
+            cv2.destroyAllWindows()
+
+    if interrupted:
+        saved_outputs = [str(path) for path in (out_path, features_path) if path is not None]
+        if saved_outputs:
+            print(f"Interrupted. Partial outputs saved to {', '.join(saved_outputs)}.")
+        else:
+            print("Interrupted.")
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Module 1: Pose overlay on video")
-    parser.add_argument(
+    parser = argparse.ArgumentParser(description="Module 1: Pose overlay on video or camera input")
+    source_group = parser.add_mutually_exclusive_group()
+    source_group.add_argument(
         "--video",
         type=Path,
-        default=Path("data/joy3.mov"),
-        help="Path to input video file (default: data/sadness.mov)",
+        default=None,
+        help=f"Path to input video file (default: {DEFAULT_VIDEO_PATH})",
+    )
+    source_group.add_argument(
+        "--camera",
+        type=int,
+        nargs="?",
+        const=0,
+        default=None,
+        help="Use a live camera device index instead of a video file (default: 0)",
     )
     parser.add_argument(
         "--no-draw",
         action="store_true",
         help="Disable skeleton overlay drawing",
     )
+    parser.add_argument(
+        "--output-video",
+        type=Path,
+        default=None,
+        help="Optional output video path. Video files save by default; camera input only records when this is set.",
+    )
+    parser.add_argument(
+        "--features-json",
+        type=Path,
+        default=None,
+        help="Optional path for timestamped feature export JSON",
+    )
+    parser.add_argument(
+        "--graph",
+        action="store_true",
+        help="Show a live graph panel for effort values and include it in the output video",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    run(args.video, draw_landmarks=not args.no_draw)
+    run(
+        video_path=args.video or (None if args.camera is not None else DEFAULT_VIDEO_PATH),
+        camera_index=args.camera,
+        draw_landmarks=not args.no_draw,
+        output_path=args.output_video,
+        features_output_path=args.features_json,
+        show_graph=args.graph,
+    )
 
 
 if __name__ == "__main__":
