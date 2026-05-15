@@ -1,7 +1,41 @@
 """
 LMA Feature Extraction (Module 2)
 
-Landmark list in -> raw movement signal dict out.
+Landmark list in -> effort dict out.
+
+Alignment with literature:
+Camurri et al. 2000  - EyesWeb: system architecture, calibration per person,
+                        Laban effort dimensions, kinesphere / personal space.
+Camurri et al. 2004  - EyesWeb Expressive Gesture Processing Library:
+                        QoM (Silhouette Motion Image proxy), Contraction Index
+                        (bounding-box method), Directness Index formula.
+Castellano et al. 2007 - QoM + CI as the two primary expressive motion features;
+                          emotion-movement mapping validated with users.
+Guo et al. 2022      - AI-driven Laban annotation; hip-to-knee normalisation;
+                        cross-frame (temporal) features improve Space dimension.
+
+Laban Effort dimensions produced:
+weight  : strong (1) ↔ light (0)
+          Proxy: QoM (active force) blended with static tension (held force).
+          Static tension captures heavy stillness that QoM misses.
+
+time    : sudden (1) ↔ sustained (0)
+          Proxy: impulsiveness (variance of distal-joint speed over 20 frames)
+          blended with velocity variance (within-frame spread).
+
+space   : direct (1) ↔ indirect (0)
+          Proxy: Directness Index of distal joints over 10-frame trails.
+          CI removed from this dimension (it belongs to Shape, not Effort Space).
+
+flow    : free (1) ↔ bound (0)
+          Proxy: fluency (inverse jerk, captures free/continuous quality)
+          blended with an inverted bound-flow ratio (fraction of frames where
+          acceleration opposes velocity = active braking = bound flow).
+          This separates flow from weight correctly.
+
+Additional:
+qom, fluency, impulsiveness, vel_var, directness, ci,
+static_tension, bound_ratio
 """
 
 from __future__ import annotations
@@ -10,11 +44,12 @@ import csv
 import os
 from collections import deque
 from dataclasses import dataclass
+from math import exp, sqrt
 from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
-CALIBRATION_FRAMES = 0
+CALIBRATION_FRAMES = 30
 ROLLING_WINDOW_FRAMES = 300
 RAW_SIGNAL_KEYS = (
     "weight",
@@ -22,16 +57,23 @@ RAW_SIGNAL_KEYS = (
     "space",
     "flow",
     "qom",
-    "qom_low",
-    "qom_rolling_high",
+    "static_tension",
     "fluency",
+    "bound_ratio",
     "impulsiveness",
     "vel_var",
     "directness",
     "ci",
 )
 
-# Used for QoM, CI, Fluency — all major body joints, excluding face/fingers
+# Hip-to-knee distance is used as a body-size normalisation factor.
+# (Guo et al. 2022: minimum std dev across subjects, reliable anatomical length.)
+LEFT_HIP   = 23
+RIGHT_HIP  = 24
+LEFT_KNEE  = 25
+RIGHT_KNEE = 26
+
+# Used for QoM, CI, static tension, fluency - all major body joints
 BODY_JOINTS = [
     0,            # nose
     11, 12,       # shoulders
@@ -44,7 +86,8 @@ BODY_JOINTS = [
     31, 32,       # foot index
 ]
 
-# Used for Impulsiveness and Directness — distal joints most expressive of path quality
+# Used for impulsiveness, directness, bound-flow - distal joints most
+# expressive of path quality and effort quality (Camurri et al. 2004)
 DISTAL_JOINTS = [
     15, 16,       # wrists
     27, 28,       # ankles
@@ -65,15 +108,59 @@ def _to_points(landmarks: Iterable) -> List[_Point]:
     points: List[_Point] = []
     for lm in landmarks:
         if hasattr(lm, "x"):
-            points.append(_Point(float(lm.x), float(lm.y), float(getattr(lm, "z", 0.0)), float(getattr(lm, "visibility", 1.0))))
+            points.append(_Point(
+                float(lm.x),
+                float(lm.y),
+                float(getattr(lm, "z", 0.0)),
+                float(getattr(lm, "visibility", 1.0)),
+            ))
         else:
-            # Expect tuple/list: (x, y, z, visibility)
             x, y, z, v = lm
             points.append(_Point(float(x), float(y), float(z), float(v)))
     return points
 
 
-def _compute_qom(curr_xy: np.ndarray, prev_xy: np.ndarray, vis_mask: np.ndarray) -> float:
+def _kalman_filter_scalar(
+    prev_x: float, prev_p: float, measurement: float, q: float, r: float
+) -> Tuple[float, float]:
+    """1-D Kalman filter. Returns (updated_state, updated_covariance)."""
+    p = prev_p + q          # predict covariance
+    k = p / (p + r)         # Kalman gain
+    x = prev_x + k * (measurement - prev_x)  # update state
+    p = (1.0 - k) * p      # update covariance
+    return x, p
+
+
+def _sigmoid(z: float) -> float:
+    return 1.0 / (1.0 + exp(-z))
+
+
+def _hip_to_knee_px(curr_xy: np.ndarray, vis_mask: np.ndarray) -> float:
+    """
+    Mean hip-to-knee distance in pixels, used as body-size normalisation.
+    Falls back to 1.0 if joints are not visible.
+    (Guo et al. 2022)
+    """
+    dists = []
+    for h, k in ((LEFT_HIP, LEFT_KNEE), (RIGHT_HIP, RIGHT_KNEE)):
+        if vis_mask[h] and vis_mask[k]:
+            d = float(np.linalg.norm(curr_xy[h] - curr_xy[k]))
+            if d > 1.0:
+                dists.append(d)
+    return float(np.mean(dists)) if dists else 1.0
+
+
+def _compute_qom(
+    curr_xy: np.ndarray,
+    prev_xy: Optional[np.ndarray],
+    vis_mask: np.ndarray,
+    norm_factor: float,
+) -> float:
+    """
+    Quantity of Motion: sum of per-body-joint frame-to-frame displacements,
+    normalised by hip-to-knee distance so it is person-size invariant.
+    (Camurri et al. 2004; Castellano et al. 2007)
+    """
     if prev_xy is None:
         return 0.0
     diffs = curr_xy - prev_xy
@@ -81,39 +168,118 @@ def _compute_qom(curr_xy: np.ndarray, prev_xy: np.ndarray, vis_mask: np.ndarray)
     body_vis_mask = vis_mask[BODY_JOINTS]
     if not np.any(body_vis_mask):
         return 0.0
-    return float(np.sum(dists[BODY_JOINTS][body_vis_mask]))
+    raw = float(np.sum(dists[BODY_JOINTS][body_vis_mask]))
+    return raw / max(norm_factor, 1.0)
 
 
-def _compute_ci(curr_xy: np.ndarray, vis_mask: np.ndarray, frame_area: float) -> float:
+def _compute_static_tension(
+    curr_xy: np.ndarray,
+    prev_xy: Optional[np.ndarray],
+    vis_mask: np.ndarray,
+    norm_factor: float,
+) -> float:
     """
-    Raw contraction proxy: 1.0 = more contracted/smaller on screen, 0.0 = more expanded/larger on screen.
-    Uses full frame area as the reference so it does not depend on a calibration phase.
+    Static tension: captures Weight (strong/light) when the body is still.
+    High when joints are spatially spread AND not moving much.
+
+    Laban's Weight effort is about the *application of force*, which includes
+    held muscular tension even in stillness - something QoM alone misses.
+    (Camurri et al. 2000: Weight is not purely about displacement.)
+
+    Formula: spatial spread of body joints * (1 / (1 + mean displacement))
     """
-    if frame_area <= 0:
-        return 0.0
     body_vis_mask = vis_mask[BODY_JOINTS]
     if not np.any(body_vis_mask):
         return 0.0
     pts = curr_xy[BODY_JOINTS][body_vis_mask]
+    spread = float(np.std(pts, axis=0).mean()) / max(norm_factor, 1.0)
+
+    if prev_xy is None:
+        return spread
+    dists = np.linalg.norm(curr_xy - prev_xy, axis=1)
+    mean_disp = float(np.mean(dists[BODY_JOINTS][body_vis_mask])) / max(norm_factor, 1.0)
+    stillness = 1.0 / (1.0 + mean_disp)
+    return float(spread * stillness)
+
+
+def _compute_ci(
+    curr_xy: np.ndarray,
+    vis_mask: np.ndarray,
+    max_area: Optional[float],
+) -> float:
+    """
+    Contraction Index: how contracted the body is relative to its own
+    maximum expansion seen during calibration.
+    1.0 = fully contracted, 0.0 = fully expanded.
+    (Camurri et al. 2004: bounding-box method, personal-space concept)
+    """
+    if max_area is None or max_area <= 0:
+        return 0.5
+    body_vis_mask = vis_mask[BODY_JOINTS]
+    if not np.any(body_vis_mask):
+        return 0.5
+    pts = curr_xy[BODY_JOINTS][body_vis_mask]
     min_xy = pts.min(axis=0)
     max_xy = pts.max(axis=0)
     area = float((max_xy[0] - min_xy[0]) * (max_xy[1] - min_xy[1]))
-    area = max(area, 0.0)
-    expansion = float(np.clip(area / frame_area, 0.0, 1.0))
+    expansion = float(np.clip(area / max_area, 0.0, 1.0))
     return 1.0 - expansion
 
 
 def _compute_fluency(jerk_window: Deque[float]) -> float:
+    """
+    Fluency: inverse of mean jerk. High = smooth, continuous movement.
+    Related to Laban's Flow (free end of the spectrum).
+    (Camurri et al. 2004)
+    """
     if len(jerk_window) == 0:
         return 1.0
     mean_jerk = float(np.mean(jerk_window))
     return 1.0 / (1.0 + mean_jerk)
 
 
+def _compute_bound_ratio(
+    vel: np.ndarray,
+    acc: np.ndarray,
+    vis_mask: np.ndarray,
+) -> float:
+    """
+    Bound-flow ratio: fraction of distal joints where acceleration opposes
+    velocity (i.e., the body is actively braking / restraining itself).
+
+    Laban's Flow is free ↔ bound. Bound flow is movement that is actively
+    controlled and could be stopped at any moment - captured here by detecting
+    deceleration (dot product of velocity and acceleration < 0).
+    Free flow is movement that cannot easily be stopped - captured by the
+    absence of such braking.
+
+    Returns 0.0 = all joints accelerating (free), 1.0 = all braking (bound).
+    """
+    opposing = 0
+    total = 0
+    for i in DISTAL_JOINTS:
+        if not vis_mask[i]:
+            continue
+        v = vel[i]
+        a = acc[i]
+        speed = float(np.linalg.norm(v))
+        if speed < 0.5:        # ignore near-still joints - noise dominated
+            continue
+        dot = float(np.dot(v, a))
+        total += 1
+        if dot < 0.0:
+            opposing += 1
+    if total == 0:
+        return 0.5             # unknown - return neutral
+    return float(opposing / total)
+
+
 def _compute_impulsiveness(vel_mag_window: Deque[float]) -> float:
     """
-    Impulsiveness: variance of mean velocity magnitude over a rolling window.
-    High = sudden bursts (quick effort). Low = sustained, even pace.
+    Impulsiveness: variance of distal-joint speed over a rolling window.
+    High = sudden bursts of speed (sudden/quick Effort).
+    Low = smooth, even pace (sustained Effort).
+    (Camurri et al. 2004; Guo et al. 2022: velocity variance as Time proxy)
     """
     if len(vel_mag_window) < 2:
         return 0.0
@@ -121,74 +287,168 @@ def _compute_impulsiveness(vel_mag_window: Deque[float]) -> float:
 
 
 def _compute_velocity_variance(vel_mag: np.ndarray, vis_mask: np.ndarray) -> float:
+    """
+    Within-frame velocity variance: how much joints differ in speed right now.
+    Secondary contributor to Time effort.
+    """
     if not np.any(vis_mask):
         return 0.0
     return float(np.var(vel_mag[vis_mask]))
 
 
 def _compute_directness(trails: Dict[int, Deque[Tuple[float, float]]]) -> float:
-    # Directness for distal joints over a window
+    """
+    Directness Index: ratio of straight-line to actual path length for
+    distal joints over a short window.
+    Near 1.0 = direct, focused path. Near 0.0 = indirect, winding path.
+    Relates to Laban's Space effort (direct ↔ indirect).
+    (Camurri et al. 2004: exact formula; Guo et al. 2022: Space dimension)
+    """
     ratios = []
     for idx in DISTAL_JOINTS:
         trail = trails.get(idx)
         if trail is None or len(trail) < 2:
             continue
         pts = np.array(trail, dtype=np.float32)
-        start = pts[0]
-        end = pts[-1]
-        straight = float(np.linalg.norm(end - start))
+        straight = float(np.linalg.norm(pts[-1] - pts[0]))
         path = float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
         if path <= 1e-6:
             ratios.append(1.0)
         else:
-            ratios.append(float(straight / path))
-    if not ratios:
-        return 0.0
-    return float(np.mean(ratios))
+            ratios.append(float(np.clip(straight / path, 0.0, 1.0)))
+    return float(np.mean(ratios)) if ratios else 0.0
+
+
+def _normalize_calib(key: str, value: float, calib_stats: Dict[str, Tuple[float, float]]) -> float:
+    """
+    Z-score against calibration baseline, pushed through sigmoid → [0, 1].
+    Values near the calibration mean return ~0.5.
+    Values significantly above return values approaching 1.
+    Person-relative, time-stable.
+    (Camurri et al. 2000: calibration to individual's parameters)
+    """
+    if key not in calib_stats:
+        return 0.5
+    mean, std = calib_stats[key]
+    if std < 1e-6:
+        return 0.5
+    z = (value - mean) / std
+    return float(_sigmoid(z))
+
+
+def _normalize_rolling(value: float, window: Deque[float]) -> float:
+    """
+    Min-max normalisation against 5th-95th percentile of recent history.
+    Adapts to the current activity level rather than the calibration baseline.
+    Used for signals that drift significantly over a session.
+    """
+    if len(window) < 10:
+        return 0.5
+    arr = np.array(window, dtype=np.float32)
+    low  = float(np.percentile(arr, 5))
+    high = float(np.percentile(arr, 95))
+    if high - low < 1e-6:
+        return 0.5
+    return float(np.clip((value - low) / (high - low), 0.0, 1.0))
 
 
 class LMAExtractor:
-    def __init__(self, frame_width: int, frame_height: int, calibration_frames: int = 0, debug: bool = False):
-        self.frame_width = frame_width
+    """
+    Extracts Laban Movement Analysis Effort dimensions from a stream of
+    MediaPipe pose landmarks.
+
+    Outputs (all normalised to [0, 1]):
+        weight  - strong (1) ↔ light (0)
+        time    - sudden (1) ↔ sustained (0)
+        space   - direct (1) ↔ indirect (0)
+        flow    - free (1) ↔ bound (0)
+
+    Plus raw intermediate signals for display / debugging.
+    """
+
+    def __init__(
+        self,
+        frame_width: int,
+        frame_height: int,
+        calibration_frames: int = CALIBRATION_FRAMES,
+        debug: bool = False,
+    ):
+        self.frame_width  = frame_width
         self.frame_height = frame_height
-        self.calibration_frames = max(0, int(calibration_frames))
+        self.calibration_frames = max(1, int(calibration_frames))
         self.debug = debug
+
         self._csv_path: Optional[str] = None
         self._csv_writer = None
-        self._csv_file = None
+        self._csv_file   = None
 
         self._frame_count = 0
-        self._prev_xy: Optional[np.ndarray] = None
+        self._calib_collecting = True
+        self._calib_frames_collected = 0
+        self._max_area: Optional[float] = None
+        self._baseline_area_accum: List[float] = []
+
+        # Kalman state: one filter per landmark per axis (x and y)
+        self._kalman_x  = np.zeros(33, dtype=np.float32)
+        self._kalman_y  = np.zeros(33, dtype=np.float32)
+        self._kalman_px = np.ones(33,  dtype=np.float32)
+        self._kalman_py = np.ones(33,  dtype=np.float32)
+
+        # Frame-to-frame history
+        self._prev_xy:  Optional[np.ndarray] = None
         self._prev_vel: Optional[np.ndarray] = None
         self._prev_acc: Optional[np.ndarray] = None
 
-        self._jerk_window: Deque[float] = deque(maxlen=15)
+        # Rolling windows
+        self._jerk_window:    Deque[float] = deque(maxlen=15)
         self._vel_mag_window: Deque[float] = deque(maxlen=20)
-        self._qom_rolling: Deque[float] = deque(maxlen=ROLLING_WINDOW_FRAMES)
-        self._trail_window: Dict[int, Deque[Tuple[float, float]]] = {i: deque(maxlen=10) for i in range(33)}
-        self._frame_area = float(max(1, frame_width * frame_height))
+
+        # Rolling windows for rolling normalisation (weight and flow)
+        self._weight_rolling: Deque[float] = deque(maxlen=ROLLING_WINDOW_FRAMES)
+        self._flow_rolling:   Deque[float] = deque(maxlen=ROLLING_WINDOW_FRAMES)
+
+        # Trails for Directness Index
+        self._trail_window: Dict[int, Deque[Tuple[float, float]]] = {
+            i: deque(maxlen=10) for i in range(33)
+        }
+
+        # Calibration raw accumulator and final stats
+        self._calib_raw: Dict[str, List[float]] = {
+            "qom":            [],
+            "static_tension": [],
+            "impulsiveness":  [],
+            "vel_var":        [],
+            "directness":     [],
+            "ci":             [],
+            "fluency":        [],
+            "bound_ratio":    [],
+        }
+        self._calib_stats: Optional[Dict[str, Tuple[float, float]]] = None
 
     def is_calibrated(self) -> bool:
-        return True
+        return self._calib_stats is not None and not self._calib_collecting
 
     def get_calibration_stats(self) -> Dict[str, Tuple[float, float]]:
-        return {}
+        return self._calib_stats or {}
 
     def get_status(self) -> str:
-        return "live (raw)"
+        if self._calib_collecting:
+            return f"calibrating ({self._calib_frames_collected}/{self.calibration_frames})"
+        return "live"
 
     def open_csv_log(self, path: str) -> None:
-        self._csv_path = os.fspath(path)
-        self._csv_file = open(self._csv_path, "w", newline="")
+        self._csv_path   = os.fspath(path)
+        self._csv_file   = open(self._csv_path, "w", newline="")
         self._csv_writer = csv.writer(self._csv_file)
         self._csv_writer.writerow(["frame", "timestamp_ms", *RAW_SIGNAL_KEYS])
 
     def close_csv_log(self) -> None:
         if self._csv_file:
             self._csv_file.close()
-            self._csv_file = None
+            self._csv_file   = None
             self._csv_writer = None
-            self._csv_path = None
+            self._csv_path   = None
+
 
     def update(self, landmarks: List, frame_index: int) -> Optional[Dict[str, float]]:
         points = _to_points(landmarks)
@@ -197,52 +457,74 @@ class LMAExtractor:
 
         vis_mask = np.array([p.visibility > 0.5 for p in points], dtype=bool)
 
+        # 1. Kalman-smoothed pixel positions
         curr_xy = np.zeros((33, 2), dtype=np.float32)
         for i, p in enumerate(points):
-            curr_xy[i, 0] = p.x * self.frame_width
-            curr_xy[i, 1] = p.y * self.frame_height
+            x_px = p.x * self.frame_width
+            y_px = p.y * self.frame_height
+            self._kalman_x[i], self._kalman_px[i] = _kalman_filter_scalar(
+                self._kalman_x[i], self._kalman_px[i], x_px, q=0.001, r=0.1
+            )
+            self._kalman_y[i], self._kalman_py[i] = _kalman_filter_scalar(
+                self._kalman_y[i], self._kalman_py[i], y_px, q=0.001, r=0.1
+            )
+            curr_xy[i, 0] = self._kalman_x[i]
+            curr_xy[i, 1] = self._kalman_y[i]
 
-        # Trails for directness
+        # 2. Body-size normalisation factor (Guo et al. 2022)
+        norm_factor = _hip_to_knee_px(curr_xy, vis_mask)
+
+        # 3. Trails for Directness Index
         for i in range(33):
             if vis_mask[i]:
                 self._trail_window[i].append((float(curr_xy[i, 0]), float(curr_xy[i, 1])))
 
-        # QoM
-        qom = _compute_qom(curr_xy, self._prev_xy, vis_mask)
+        # 4. QoM - normalised by body size
+        qom = _compute_qom(curr_xy, self._prev_xy, vis_mask, norm_factor)
 
-        # Velocity / acceleration / jerk
-        if self._prev_xy is None:
-            vel = np.zeros_like(curr_xy)
-        else:
-            vel = curr_xy - self._prev_xy
+        # 5. Velocity / acceleration / jerk (finite differences)
+        vel  = curr_xy - self._prev_xy  if self._prev_xy  is not None else np.zeros_like(curr_xy)
+        acc  = vel  - self._prev_vel    if self._prev_vel  is not None else np.zeros_like(curr_xy)
+        jerk = acc  - self._prev_acc    if self._prev_acc  is not None else np.zeros_like(curr_xy)
 
-        if self._prev_vel is None:
-            acc = np.zeros_like(curr_xy)
-        else:
-            acc = vel - self._prev_vel
-
-        if self._prev_acc is None:
-            jerk = np.zeros_like(curr_xy)
-        else:
-            jerk = acc - self._prev_acc
-
-        vel_mag = np.linalg.norm(vel, axis=1)
+        vel_mag  = np.linalg.norm(vel,  axis=1)
         jerk_mag = np.linalg.norm(jerk, axis=1)
 
+        # 6. Fluency - inverse mean jerk over body joints (→ Flow)
         body_vis_mask = vis_mask[BODY_JOINTS]
         if np.any(body_vis_mask):
             self._jerk_window.append(float(np.mean(jerk_mag[BODY_JOINTS][body_vis_mask])))
         fluency = _compute_fluency(self._jerk_window)
 
+        # 7. Bound-flow ratio - braking fraction of distal joints (→ Flow)
+        bound_ratio = _compute_bound_ratio(vel, acc, vis_mask)
+
+        # 8. Impulsiveness - speed variance over time (→ Time)
         distal_vis_mask = vis_mask[DISTAL_JOINTS]
         if np.any(distal_vis_mask):
             mean_vel = float(np.mean(vel_mag[DISTAL_JOINTS][distal_vis_mask]))
-            self._vel_mag_window.append(mean_vel)
+            self._vel_mag_window.append(mean_vel / max(norm_factor, 1.0))
         impulsiveness = _compute_impulsiveness(self._vel_mag_window)
 
-        vel_var = _compute_velocity_variance(vel_mag, vis_mask)
+        # 9. Velocity variance - within-frame spread (→ Time)
+        vel_var = _compute_velocity_variance(vel_mag / max(norm_factor, 1.0), vis_mask)
 
-        # Current body bounding box area
+        # 10. Contraction Index (→ Shape; used internally, not blended into Space)
+        # Calibration max area updated during calibration phase below.
+        ci = _compute_ci(curr_xy, vis_mask, self._max_area)
+
+        # 11. Static tension (→ Weight)
+        static_tension = _compute_static_tension(curr_xy, self._prev_xy, vis_mask, norm_factor)
+
+        # 12. Directness Index (→ Space)
+        directness = _compute_directness(self._trail_window)
+
+        # 13. Update frame history
+        self._prev_xy  = curr_xy
+        self._prev_vel = vel
+        self._prev_acc = acc
+
+        # 14. Body bounding-box area for CI calibration
         if np.any(body_vis_mask):
             pts = curr_xy[BODY_JOINTS][body_vis_mask]
             min_xy = pts.min(axis=0)
@@ -251,56 +533,122 @@ class LMAExtractor:
         else:
             area = 1e-6
 
-        ci = _compute_ci(curr_xy, vis_mask, self._frame_area)
+        # 15. Calibration phase - collect baseline statistics
+        if self._calib_collecting:
+            self._baseline_area_accum.append(area)
+            self._max_area = max(self._max_area or 0.0, area)
+            # Recompute CI with the growing max_area
+            ci = _compute_ci(curr_xy, vis_mask, self._max_area)
 
-        directness = _compute_directness(self._trail_window)
+            self._calib_raw["qom"].append(qom)
+            self._calib_raw["static_tension"].append(static_tension)
+            self._calib_raw["impulsiveness"].append(impulsiveness)
+            self._calib_raw["vel_var"].append(vel_var)
+            self._calib_raw["directness"].append(directness)
+            self._calib_raw["ci"].append(ci)
+            self._calib_raw["fluency"].append(fluency)
+            self._calib_raw["bound_ratio"].append(bound_ratio)
 
-        # Update history
-        self._prev_xy = curr_xy
-        self._prev_vel = vel
-        self._prev_acc = acc
+            self._calib_frames_collected += 1
 
-        self._qom_rolling.append(qom)
-        qom_window = np.array(self._qom_rolling, dtype=np.float32)
-        qom_low = float(np.percentile(qom_window, 5)) if len(qom_window) > 0 else 0.0
-        qom_high = float(np.percentile(qom_window, 95)) if len(qom_window) > 0 else 0.0
+            if self._calib_frames_collected >= self.calibration_frames:
+                self._calib_collecting = False
+                self._max_area = float(np.max(self._baseline_area_accum))
+                self._calib_stats = {}
+                for k, vals in self._calib_raw.items():
+                    arr = np.array(vals, dtype=np.float32)
+                    self._calib_stats[k] = (float(np.mean(arr)), float(np.std(arr)))
+                if self.debug:
+                    print(f"[LMA] Calibration complete. Stats: {self._calib_stats}")
 
-        weight = qom
-        time = 0.7 * impulsiveness + 0.3 * vel_var
-        space = 0.6 * directness + 0.4 * (1.0 - ci)
-        flow = fluency
+            self._frame_count += 1
+            return None  # no output during calibration
 
-        output = {
+        # 16. Normalise each raw feature
+        """
+        Calibration-relative (sigmoid): features whose meaningful
+        range is defined relative to the person's neutral baseline.
+        Rolling percentile: features used for the final Laban
+        outputs where within-session adaptation matters more -
+        specifically weight (QoM-based) and flow (fluency-based),
+        which have large absolute ranges across people and sessions.
+        
+        Weight raw blend (before rolling normalisation)
+        QoM captures active movement force; static_tension captures held force.
+        Blend 60/40 - QoM dominates because active force is the primary
+        correlate of Laban's strong/light (Camurri et al. 2004).
+        """
+
+        cs = self._calib_stats  # shorthand
+
+        qom_n     = _normalize_calib("qom",            qom,            cs)
+        tension_n = _normalize_calib("static_tension", static_tension, cs)
+        weight_raw = 0.6 * qom_n + 0.4 * tension_n
+
+        self._weight_rolling.append(weight_raw)
+        weight = _normalize_rolling(weight_raw, self._weight_rolling)
+
+        # Time: impulsiveness (dominant) + velocity variance (secondary)
+        # Both relate to suddenness vs. sustainedness.
+        # Calibration-relative normalisation is sufficient here since
+        # the signal doesn't drift the way QoM does.
+        imp_n    = _normalize_calib("impulsiveness", impulsiveness, cs)
+        velvar_n = _normalize_calib("vel_var",       vel_var,       cs)
+        time = float(np.clip(0.7 * imp_n + 0.3 * velvar_n, 0.0, 1.0))
+
+        # Space: Directness Index only.
+        # CI is intentionally excluded - it belongs to Laban's Shape dimension
+        # (kinesphere / personal space), NOT to Effort Space.
+        # (Camurri et al. 2004; Laban 1963)
+        direct_n = _normalize_calib("directness", directness, cs)
+        space = float(np.clip(direct_n, 0.0, 1.0))
+
+        # Flow: fluency (free end) blended with inverted bound ratio (bound end).
+        # fluency captures smooth continuity; bound_ratio captures active restraint.
+        # Together they cover both poles of Laban's free ↔ bound spectrum.
+        fluency_n    = _normalize_calib("fluency",    fluency,    cs)
+        bound_n      = _normalize_calib("bound_ratio", bound_ratio, cs)
+        flow_raw = 0.6 * fluency_n + 0.4 * (1.0 - bound_n)
+
+        self._flow_rolling.append(flow_raw)
+        flow = _normalize_rolling(flow_raw, self._flow_rolling)
+
+        # 17. Assemble output
+        output: Dict[str, float] = {
+            # Four Laban Effort dimensions.
             "weight": weight,
-            "time": time,
-            "space": space,
-            "flow": flow,
-            "qom": qom,
-            "qom_low": qom_low,
-            "qom_rolling_high": qom_high,
-            "fluency": fluency,
-            "impulsiveness": impulsiveness,
-            "vel_var": vel_var,
-            "directness": directness,
-            "ci": ci,
+            "time":   time,
+            "space":  space,
+            "flow":   flow,
+            # Raw intermediate signals for display.
+            "qom":            qom,
+            "static_tension": static_tension,
+            "fluency":        fluency,
+            "bound_ratio":    bound_ratio,
+            "impulsiveness":  impulsiveness,
+            "vel_var":        vel_var,
+            "directness":     directness,
+            "ci":             ci,
         }
 
+        # 18. Optional CSV logging
         if self._csv_writer is not None:
             timestamp_ms = (frame_index / 30.0) * 1000.0
             self._csv_writer.writerow([
                 frame_index,
                 round(timestamp_ms, 2),
-                *[round(float(output[key]), 6) for key in RAW_SIGNAL_KEYS],
+                *[round(output[key], 4) for key in RAW_SIGNAL_KEYS],
             ])
 
-        self._frame_count += 1
-
+        # 19. Optional debug payload
         if self.debug:
             output["debug"] = {
-                "qom_low": qom_low,
-                "qom_rolling_high": qom_high,
-                "body_area": area,
-                "status": self.get_status(),
+                "norm_factor_px": norm_factor,
+                "body_area_px2":  area,
+                "max_area_px2":   self._max_area,
+                "calib_stats":    self._calib_stats,
+                "status":         self.get_status(),
             }
 
+        self._frame_count += 1
         return output
