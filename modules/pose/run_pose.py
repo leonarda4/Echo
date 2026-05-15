@@ -20,26 +20,43 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
-from modules.features import LMAExtractor
+from modules.features import LMAExtractor, RAW_SIGNAL_KEYS
 
-EFFORT_KEYS = ("weight", "time", "space", "flow")
-EFFORT_LABELS = {
+GRAPH_KEYS = RAW_SIGNAL_KEYS
+GRAPH_LABELS = {
     "weight": "Weight",
     "time": "Time",
     "space": "Space",
     "flow": "Flow",
+    "qom": "QoM",
+    "qom_low": "QoM Low",
+    "qom_rolling_high": "QoM High",
+    "fluency": "Fluency",
+    "impulsiveness": "Impulsive",
+    "vel_var": "Vel Var",
+    "directness": "Direct",
+    "ci": "CI",
 }
-EFFORT_COLORS = {
+GRAPH_COLORS = {
     "weight": (90, 100, 255),
     "time": (0, 210, 255),
     "space": (255, 200, 80),
     "flow": (120, 220, 110),
+    "qom": (255, 120, 140),
+    "qom_low": (140, 140, 255),
+    "qom_rolling_high": (255, 140, 220),
+    "fluency": (110, 255, 170),
+    "impulsiveness": (0, 165, 255),
+    "vel_var": (60, 220, 220),
+    "directness": (255, 170, 70),
+    "ci": (190, 120, 255),
 }
 GRAPH_BG = (18, 18, 22)
 GRAPH_GRID = (55, 55, 60)
 GRAPH_TEXT = (235, 235, 235)
 GRAPH_SUBTEXT = (160, 160, 165)
 GRAPH_WINDOW_MS = 8000
+GRAPH_COLUMNS = 3
 DEFAULT_VIDEO_PATH = Path("data/joy3.mov")
 CAMERA_WARMUP_SECONDS = 2.5
 CAMERA_WARMUP_INTERVAL_SECONDS = 0.05
@@ -270,7 +287,34 @@ def _next_timestamp_ms(
 
 
 def _graph_panel_width(video_width: int) -> int:
-    return max(420, min(560, video_width // 2))
+    return max(760, min(1080, int(video_width * 1.1)))
+
+
+def _format_graph_value(value: Optional[float]) -> str:
+    if value is None:
+        return "--"
+    magnitude = abs(value)
+    if magnitude >= 1000:
+        return f"{value:.0f}"
+    if magnitude >= 100:
+        return f"{value:.1f}"
+    if magnitude >= 10:
+        return f"{value:.2f}"
+    if magnitude >= 1:
+        return f"{value:.3f}"
+    return f"{value:.4f}"
+
+
+def _series_bounds(values: list[float]) -> tuple[float, float]:
+    if not values:
+        return 0.0, 1.0
+    low = min(values)
+    high = max(values)
+    if abs(high - low) < 1e-9:
+        padding = max(0.1, abs(high) * 0.1, 1e-3)
+        return low - padding, high + padding
+    padding = max((high - low) * 0.08, 1e-3)
+    return low - padding, high + padding
 
 
 def _build_feature_record(
@@ -322,12 +366,12 @@ def _append_graph_history(
     timestamp_ms: int,
     effort: Optional[dict[str, float]],
 ) -> None:
-    for key in EFFORT_KEYS:
+    for key in GRAPH_KEYS:
         value = None if effort is None else float(effort[key])
         graph_history[key].append((timestamp_ms, value))
 
     cutoff_ms = max(0, timestamp_ms - GRAPH_WINDOW_MS - 1000)
-    for key in EFFORT_KEYS:
+    for key in GRAPH_KEYS:
         while graph_history[key] and graph_history[key][0][0] < cutoff_ms:
             graph_history[key].popleft()
 
@@ -342,15 +386,9 @@ def _draw_graph_panel(
     extractor: LMAExtractor,
 ) -> np.ndarray:
     panel = np.full((height, width, 3), GRAPH_BG, dtype=np.uint8)
-    plot_left = 58
-    plot_top = 112
-    plot_right = width - 24
-    plot_bottom = height - 52
-    plot_width = plot_right - plot_left
-    plot_height = plot_bottom - plot_top
     window_start = max(0, timestamp_ms - GRAPH_WINDOW_MS)
 
-    cv2.putText(panel, "Effort Signals", (20, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.9, GRAPH_TEXT, 2, cv2.LINE_AA)
+    cv2.putText(panel, "Raw Movement Signals", (20, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.9, GRAPH_TEXT, 2, cv2.LINE_AA)
     status = extractor.get_status()
     cv2.putText(
         panel,
@@ -373,88 +411,123 @@ def _draw_graph_panel(
         cv2.LINE_AA,
     )
 
-    for idx, key in enumerate(EFFORT_KEYS):
-        col = idx % 2
-        row = idx // 2
-        x = 20 + col * 180
-        y = 100 + row * 26
-        cv2.line(panel, (x, y), (x + 20, y), EFFORT_COLORS[key], 3, cv2.LINE_AA)
-        value_text = "--" if current_effort is None else f"{current_effort[key]:.2f}"
+    top = 108
+    left = 16
+    right = width - 16
+    bottom = height - 16
+    gap_x = 12
+    gap_y = 12
+    rows = (len(GRAPH_KEYS) + GRAPH_COLUMNS - 1) // GRAPH_COLUMNS
+    tile_width = max(180, (right - left - gap_x * (GRAPH_COLUMNS - 1)) // GRAPH_COLUMNS)
+    tile_height = max(82, (bottom - top - gap_y * (rows - 1)) // rows)
+
+    for idx, key in enumerate(GRAPH_KEYS):
+        row = idx // GRAPH_COLUMNS
+        col = idx % GRAPH_COLUMNS
+        tile_left = left + col * (tile_width + gap_x)
+        tile_top = top + row * (tile_height + gap_y)
+        tile_right = min(right, tile_left + tile_width)
+        tile_bottom = min(bottom, tile_top + tile_height)
+        chart_left = tile_left + 8
+        chart_right = tile_right - 8
+        chart_top = tile_top + 28
+        chart_bottom = tile_bottom - 18
+        chart_width = max(1, chart_right - chart_left)
+        chart_height = max(1, chart_bottom - chart_top)
+        current_value = None if current_effort is None else float(current_effort[key])
+
+        values = [
+            float(value)
+            for ts, value in graph_history[key]
+            if value is not None and ts >= window_start
+        ]
+        low, high = _series_bounds(values)
+        span = max(high - low, 1e-9)
+
+        cv2.rectangle(panel, (tile_left, tile_top), (tile_right, tile_bottom), GRAPH_GRID, 1)
+        cv2.line(
+            panel,
+            (chart_left, chart_top + chart_height // 2),
+            (chart_right, chart_top + chart_height // 2),
+            GRAPH_GRID,
+            1,
+            cv2.LINE_AA,
+        )
         cv2.putText(
             panel,
-            f"{EFFORT_LABELS[key]} {value_text}",
-            (x + 28, y + 5),
+            GRAPH_LABELS[key],
+            (tile_left + 8, tile_top + 17),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
+            0.45,
             GRAPH_TEXT,
             1,
             cv2.LINE_AA,
         )
-
-    for tick in range(5):
-        value = tick / 4
-        y = plot_bottom - int(plot_height * value)
-        cv2.line(panel, (plot_left, y), (plot_right, y), GRAPH_GRID, 1, cv2.LINE_AA)
         cv2.putText(
             panel,
-            f"{value:.2f}",
-            (10, y + 5),
+            _format_graph_value(current_value),
+            (tile_right - 78, tile_top + 17),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.45,
+            0.42,
+            GRAPH_SUBTEXT,
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            panel,
+            _format_graph_value(high),
+            (tile_left + 8, tile_top + 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            GRAPH_SUBTEXT,
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            panel,
+            _format_graph_value(low),
+            (tile_left + 8, tile_bottom - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            GRAPH_SUBTEXT,
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            panel,
+            f"-{GRAPH_WINDOW_MS / 1000:.0f}s",
+            (tile_left + 48, tile_bottom - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
+            GRAPH_SUBTEXT,
+            1,
+            cv2.LINE_AA,
+        )
+        cv2.putText(
+            panel,
+            "now",
+            (tile_right - 28, tile_bottom - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.35,
             GRAPH_SUBTEXT,
             1,
             cv2.LINE_AA,
         )
 
-    cv2.rectangle(panel, (plot_left, plot_top), (plot_right, plot_bottom), GRAPH_GRID, 1)
-    cv2.line(panel, (plot_right, plot_top), (plot_right, plot_bottom), (95, 95, 100), 1, cv2.LINE_AA)
-
-    for key in EFFORT_KEYS:
         points = []
         for ts, value in graph_history[key]:
             if value is None or ts < window_start:
                 continue
-            x = plot_left + int(((ts - window_start) / max(1, GRAPH_WINDOW_MS)) * plot_width)
-            y = plot_bottom - int(np.clip(value, 0.0, 1.0) * plot_height)
+            x = chart_left + int(((ts - window_start) / max(1, GRAPH_WINDOW_MS)) * chart_width)
+            normalized = (float(value) - low) / span
+            y = chart_bottom - int(np.clip(normalized, 0.0, 1.0) * chart_height)
             points.append((x, y))
 
         if len(points) >= 2:
             polyline = np.array(points, dtype=np.int32).reshape((-1, 1, 2))
-            cv2.polylines(panel, [polyline], False, EFFORT_COLORS[key], 2, cv2.LINE_AA)
-
+            cv2.polylines(panel, [polyline], False, GRAPH_COLORS[key], 2, cv2.LINE_AA)
         if points:
-            cv2.circle(panel, points[-1], 4, EFFORT_COLORS[key], -1, cv2.LINE_AA)
-
-    cv2.putText(
-        panel,
-        "0",
-        (plot_left - 5, plot_bottom + 22),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.45,
-        GRAPH_SUBTEXT,
-        1,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        panel,
-        f"-{GRAPH_WINDOW_MS / 1000:.0f}s",
-        (plot_left, plot_bottom + 22),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.45,
-        GRAPH_SUBTEXT,
-        1,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        panel,
-        "now",
-        (plot_right - 28, plot_bottom + 22),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.45,
-        GRAPH_SUBTEXT,
-        1,
-        cv2.LINE_AA,
-    )
+            cv2.circle(panel, points[-1], 3, GRAPH_COLORS[key], -1, cv2.LINE_AA)
     return panel
 
 
@@ -521,7 +594,7 @@ def run(
 
     extractor = LMAExtractor(frame_width=width, frame_height=height)
     feature_frames: Optional[list[dict[str, object]]] = [] if features_path is not None else None
-    graph_history = {key: deque() for key in EFFORT_KEYS}
+    graph_history = {key: deque() for key in GRAPH_KEYS}
     interrupted = False
     started_at = time.perf_counter()
     last_timestamp_ms = -1

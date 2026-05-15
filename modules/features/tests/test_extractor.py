@@ -2,7 +2,7 @@ import csv
 
 import numpy as np
 
-from modules.features.extractor import LMAExtractor
+from modules.features.extractor import LMAExtractor, RAW_SIGNAL_KEYS
 
 
 def _make_landmarks(xs, ys, vis=1.0):
@@ -26,93 +26,80 @@ def _jitter_frame(n=33, rng=None):
     return _make_landmarks(xs, ys, vis=1.0)
 
 
-def _advance_until_status(ex, target_prefix, start_frame=0, limit=240):
-    frame = start_frame
-    for _ in range(limit):
-        assert ex.update(_stationary_frame(), frame) is None
-        frame += 1
-        if ex.get_status().startswith(target_prefix):
-            return frame
-    raise AssertionError(f"Extractor never reached status prefix {target_prefix!r}")
-
-
-def _advance_to_live(ex, start_frame=0):
-    frame = _advance_until_status(ex, "calibrating", start_frame=start_frame)
-    frame = _advance_until_status(ex, "live", start_frame=frame)
-    assert ex.get_status() == "live"
-    return frame
-
-
-def test_calibration_returns_none():
+def test_raw_mode_returns_output_immediately():
     ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=30)
-    _advance_to_live(ex)
-    assert ex.get_status() == "live"
 
+    out = ex.update(_stationary_frame(), 0)
 
-def test_effort_range_after_calibration():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=30)
-    frame = _advance_to_live(ex)
-    out = ex.update(_smooth_frame(t=frame), frame)
     assert out is not None
-    for k in ("weight", "time", "space", "flow"):
-        assert 0.0 <= out[k] <= 1.0
-
-
-def test_calibration_starts_immediately():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=30)
-    assert ex.get_status().startswith("calibrating")
-    assert ex.update(_smooth_frame(t=0), 0) is None
-    assert ex.get_status() == "calibrating (1/30)"
-
-
-def test_respects_configured_calibration_frames():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=3)
-    for frame in range(3):
-        assert ex.update(_stationary_frame(), frame) is None
-    assert ex.get_status() == "live"
+    assert ex.get_status() == "live (raw)"
     assert ex.is_calibrated()
 
 
-def test_jittery_flow_lower_than_smooth():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=30)
-    frame = _advance_to_live(ex)
+def test_output_contains_all_signal_keys():
+    ex = LMAExtractor(frame_width=640, frame_height=480)
 
-    smooth_flows = []
-    for i in range(10):
-        out = ex.update(_smooth_frame(t=frame + i), frame + i)
-        smooth_flows.append(out["flow"])
+    ex.update(_stationary_frame(), 0)
+    out = ex.update(_smooth_frame(t=1), 1)
+
+    assert out is not None
+    assert set(RAW_SIGNAL_KEYS).issubset(out.keys())
+
+
+def test_qom_increases_when_body_moves():
+    ex = LMAExtractor(frame_width=640, frame_height=480)
+
+    still = ex.update(_stationary_frame(), 0)
+    moving = ex.update(_smooth_frame(t=1), 1)
+
+    assert still is not None
+    assert moving is not None
+    assert moving["qom"] > still["qom"]
+    assert moving["weight"] == moving["qom"]
+
+
+def test_jittery_flow_lower_than_smooth():
+    smooth_ex = LMAExtractor(frame_width=640, frame_height=480)
+    jitter_ex = LMAExtractor(frame_width=640, frame_height=480)
+
+    smooth_flows = [smooth_ex.update(_smooth_frame(t=i), i)["flow"] for i in range(12)]
 
     rng = np.random.default_rng(42)
-    jitter_flows = []
-    for i in range(10):
-        out = ex.update(_jitter_frame(rng=rng), frame + 100 + i)
-        if out is not None:
-            jitter_flows.append(out["flow"])
+    jitter_flows = [jitter_ex.update(_jitter_frame(rng=rng), i)["flow"] for i in range(12)]
 
     assert np.mean(jitter_flows) < np.mean(smooth_flows)
 
 
-def test_calibration_stats_keys():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=30)
-    _advance_to_live(ex)
-    stats = ex.get_calibration_stats()
-    for key in ("qom", "impulsiveness", "vel_var", "directness", "ci", "fluency"):
-        assert key in stats
+def test_qom_window_bounds_are_available():
+    ex = LMAExtractor(frame_width=640, frame_height=480)
+
+    out = None
+    for frame in range(8):
+        out = ex.update(_smooth_frame(t=frame), frame)
+
+    assert out is not None
+    assert isinstance(out["qom_low"], float)
+    assert isinstance(out["qom_rolling_high"], float)
 
 
-def test_csv_logging_writes_output_frame(tmp_path):
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=30)
+def test_calibration_stats_are_empty_in_raw_mode():
+    ex = LMAExtractor(frame_width=640, frame_height=480)
+
+    ex.update(_stationary_frame(), 0)
+
+    assert ex.get_calibration_stats() == {}
+
+
+def test_csv_logging_writes_all_signal_columns(tmp_path):
+    ex = LMAExtractor(frame_width=640, frame_height=480)
     csv_path = tmp_path / "effort.csv"
     ex.open_csv_log(str(csv_path))
 
-    frame = _advance_to_live(ex)
-    out = ex.update(_smooth_frame(t=frame), frame)
-    assert out is not None
-
+    ex.update(_smooth_frame(t=0), 0)
     ex.close_csv_log()
 
     with csv_path.open(newline="") as handle:
         rows = list(csv.reader(handle))
 
-    assert rows[0] == ["frame", "timestamp_ms", "weight", "time", "space", "flow"]
-    assert rows[1][0] == str(frame)
+    assert rows[0] == ["frame", "timestamp_ms", *RAW_SIGNAL_KEYS]
+    assert rows[1][0] == "0"
