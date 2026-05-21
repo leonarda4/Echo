@@ -92,6 +92,25 @@ def test_classify_emotion_uses_effort_weight_and_ci():
     assert emotion["confidence"] == emotion["scores"]["happiness"]
 
 
+def test_classify_emotion_uses_windowed_classifier_when_provided():
+    classifier = run_pose.EmotionClassifier(window=5, min_frames=1)
+
+    emotion = run_pose._classify_emotion(
+        {
+            "weight": 0.8,
+            "time": 0.5,
+            "space": 0.5,
+            "flow": 0.35,
+            "ci": 0.35,
+        },
+        classifier=classifier,
+    )
+
+    assert emotion is not None
+    assert emotion["emotion"] == "determination"
+    assert emotion["confidence"] == emotion["scores"]["determination"]
+
+
 def test_build_feature_record_includes_emotion_payload():
     effort = {"weight": 0.7, "ci": 0.2}
     emotion = {

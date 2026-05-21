@@ -20,7 +20,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
-from modules.features import LMAExtractor, RAW_SIGNAL_KEYS, classify_emotion_soft
+from modules.features import EmotionClassifier, LMAExtractor, RAW_SIGNAL_KEYS, classify_emotion_soft
 
 GRAPH_KEYS = RAW_SIGNAL_KEYS
 GRAPH_LABELS = {
@@ -72,6 +72,7 @@ CI_BIGGER_BOX = (255, 210, 90)
 CI_AREA_TOLERANCE = 0.10
 EMOTION_COLORS = {
     "anger": (80, 90, 255),
+    "determination": (90, 190, 235),
     "fear": (130, 180, 255),
     "happiness": (90, 220, 255),
     "sadness": (220, 140, 90),
@@ -336,11 +337,14 @@ def _series_bounds(values: list[float]) -> tuple[float, float]:
 
 def _classify_emotion(
     effort: Optional[Mapping[str, float]],
+    classifier: Optional[EmotionClassifier] = None,
 ) -> Optional[dict[str, object]]:
     if effort is None:
         return None
     if "weight" not in effort or "ci" not in effort:
         return None
+    if classifier is not None:
+        return classifier.update(effort)
     return classify_emotion_soft(
         weight=float(effort["weight"]),
         ci=float(effort["ci"]),
@@ -906,6 +910,7 @@ def run(
             raise RuntimeError(f"Failed to open video writer: {out_path}")
 
     extractor = LMAExtractor(frame_width=width, frame_height=height)
+    emotion_classifier = EmotionClassifier()
     feature_frames: Optional[list[dict[str, object]]] = [] if features_path is not None else None
     graph_history = {key: deque() for key in GRAPH_KEYS}
     interrupted = False
@@ -939,7 +944,7 @@ def run(
 
                     landmarks = extract_landmarks_legacy(results)
                     effort = extractor.update(landmarks, frame_idx)
-                    emotion = _classify_emotion(effort)
+                    emotion = _classify_emotion(effort, classifier=emotion_classifier)
                     if feature_frames is not None:
                         feature_frames.append(
                             _build_feature_record(frame_idx, timestamp_ms, landmarks, effort, emotion, extractor)
@@ -1000,7 +1005,7 @@ def run(
 
                     landmarks = extract_landmarks_tasks(results)
                     effort = extractor.update(landmarks, frame_idx)
-                    emotion = _classify_emotion(effort)
+                    emotion = _classify_emotion(effort, classifier=emotion_classifier)
                     if feature_frames is not None:
                         feature_frames.append(
                             _build_feature_record(frame_idx, timestamp_ms, landmarks, effort, emotion, extractor)
