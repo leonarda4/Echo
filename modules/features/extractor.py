@@ -104,6 +104,19 @@ class _Point:
     visibility: float
 
 
+@dataclass(frozen=True)
+class _BodyBox:
+    left: float
+    top: float
+    right: float
+    bottom: float
+    width: float
+    height: float
+    area: float
+    center_x: float
+    center_y: float
+
+
 def _to_points(landmarks: Iterable) -> List[_Point]:
     points: List[_Point] = []
     for lm in landmarks:
@@ -133,6 +146,34 @@ def _kalman_filter_scalar(
 
 def _sigmoid(z: float) -> float:
     return 1.0 / (1.0 + exp(-z))
+
+
+def _compute_body_box(
+    curr_xy: np.ndarray,
+    vis_mask: np.ndarray,
+) -> Optional[_BodyBox]:
+    body_vis_mask = vis_mask[BODY_JOINTS]
+    if not np.any(body_vis_mask):
+        return None
+
+    pts = curr_xy[BODY_JOINTS][body_vis_mask]
+    min_xy = pts.min(axis=0)
+    max_xy = pts.max(axis=0)
+    width = float(max(max_xy[0] - min_xy[0], 1e-6))
+    height = float(max(max_xy[1] - min_xy[1], 1e-6))
+    center_x = float((min_xy[0] + max_xy[0]) * 0.5)
+    center_y = float((min_xy[1] + max_xy[1]) * 0.5)
+    return _BodyBox(
+        left=float(min_xy[0]),
+        top=float(min_xy[1]),
+        right=float(max_xy[0]),
+        bottom=float(max_xy[1]),
+        width=width,
+        height=height,
+        area=float(width * height),
+        center_x=center_x,
+        center_y=center_y,
+    )
 
 
 def _hip_to_knee_px(curr_xy: np.ndarray, vis_mask: np.ndarray) -> float:
@@ -203,8 +244,7 @@ def _compute_static_tension(
 
 
 def _compute_ci(
-    curr_xy: np.ndarray,
-    vis_mask: np.ndarray,
+    body_box: Optional[_BodyBox],
     max_area: Optional[float],
 ) -> float:
     """
@@ -213,16 +253,9 @@ def _compute_ci(
     1.0 = fully contracted, 0.0 = fully expanded.
     (Camurri et al. 2004: bounding-box method, personal-space concept)
     """
-    if max_area is None or max_area <= 0:
+    if max_area is None or max_area <= 0 or body_box is None:
         return 0.5
-    body_vis_mask = vis_mask[BODY_JOINTS]
-    if not np.any(body_vis_mask):
-        return 0.5
-    pts = curr_xy[BODY_JOINTS][body_vis_mask]
-    min_xy = pts.min(axis=0)
-    max_xy = pts.max(axis=0)
-    area = float((max_xy[0] - min_xy[0]) * (max_xy[1] - min_xy[1]))
-    expansion = float(np.clip(area / max_area, 0.0, 1.0))
+    expansion = float(np.clip(body_box.area / max_area, 0.0, 1.0))
     return 1.0 - expansion
 
 
@@ -387,6 +420,8 @@ class LMAExtractor:
         self._calib_frames_collected = 0
         self._max_area: Optional[float] = None
         self._baseline_area_accum: List[float] = []
+        self._body_box: Optional[_BodyBox] = None
+        self._reference_body_box: Optional[_BodyBox] = None
 
         # Kalman state: one filter per landmark per axis (x and y)
         self._kalman_x  = np.zeros(33, dtype=np.float32)
@@ -436,6 +471,32 @@ class LMAExtractor:
             return f"calibrating ({self._calib_frames_collected}/{self.calibration_frames})"
         return "live"
 
+    def get_ci_overlay_state(self) -> Optional[Dict[str, float | bool | str]]:
+        if self._body_box is None:
+            return None
+
+        reference_box = self._reference_body_box or self._body_box
+        reference_area = float(self._max_area or reference_box.area or self._body_box.area)
+        area_ratio = self._body_box.area / reference_area if reference_area > 0.0 else 1.0
+
+        return {
+            "left": self._body_box.left,
+            "top": self._body_box.top,
+            "right": self._body_box.right,
+            "bottom": self._body_box.bottom,
+            "center_x": self._body_box.center_x,
+            "center_y": self._body_box.center_y,
+            "width": self._body_box.width,
+            "height": self._body_box.height,
+            "area": self._body_box.area,
+            "reference_width": reference_box.width,
+            "reference_height": reference_box.height,
+            "reference_area": reference_area,
+            "area_ratio": float(area_ratio),
+            "calibrated": self.is_calibrated(),
+            "status": self.get_status(),
+        }
+
     def open_csv_log(self, path: str) -> None:
         self._csv_path   = os.fspath(path)
         self._csv_file   = open(self._csv_path, "w", newline="")
@@ -453,6 +514,7 @@ class LMAExtractor:
     def update(self, landmarks: List, frame_index: int) -> Optional[Dict[str, float]]:
         points = _to_points(landmarks)
         if len(points) != 33:
+            self._body_box = None
             return None
 
         vis_mask = np.array([p.visibility > 0.5 for p in points], dtype=bool)
@@ -511,7 +573,9 @@ class LMAExtractor:
 
         # 10. Contraction Index (→ Shape; used internally, not blended into Space)
         # Calibration max area updated during calibration phase below.
-        ci = _compute_ci(curr_xy, vis_mask, self._max_area)
+        body_box = _compute_body_box(curr_xy, vis_mask)
+        self._body_box = body_box
+        ci = _compute_ci(body_box, self._max_area)
 
         # 11. Static tension (→ Weight)
         static_tension = _compute_static_tension(curr_xy, self._prev_xy, vis_mask, norm_factor)
@@ -525,20 +589,16 @@ class LMAExtractor:
         self._prev_acc = acc
 
         # 14. Body bounding-box area for CI calibration
-        if np.any(body_vis_mask):
-            pts = curr_xy[BODY_JOINTS][body_vis_mask]
-            min_xy = pts.min(axis=0)
-            max_xy = pts.max(axis=0)
-            area = float(max((max_xy[0] - min_xy[0]) * (max_xy[1] - min_xy[1]), 1e-6))
-        else:
-            area = 1e-6
+        area = body_box.area if body_box is not None else 1e-6
 
         # 15. Calibration phase - collect baseline statistics
         if self._calib_collecting:
             self._baseline_area_accum.append(area)
-            self._max_area = max(self._max_area or 0.0, area)
+            if area >= (self._max_area or 0.0):
+                self._max_area = area
+                self._reference_body_box = body_box
             # Recompute CI with the growing max_area
-            ci = _compute_ci(curr_xy, vis_mask, self._max_area)
+            ci = _compute_ci(body_box, self._max_area)
 
             self._calib_raw["qom"].append(qom)
             self._calib_raw["static_tension"].append(static_tension)

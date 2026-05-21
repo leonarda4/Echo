@@ -22,14 +22,18 @@ class _FakeCapture:
 
 
 class _FakeExtractor:
-    def __init__(self, calibrated=True):
+    def __init__(self, calibrated=True, ci_state=None):
         self._calibrated = calibrated
+        self._ci_state = ci_state
 
     def is_calibrated(self):
         return self._calibrated
 
     def get_status(self):
         return "live" if self._calibrated else "calibrating"
+
+    def get_ci_overlay_state(self):
+        return self._ci_state
 
 
 def test_read_first_frame_with_retry_allows_camera_warmup(monkeypatch):
@@ -126,6 +130,36 @@ def test_draw_emotion_overlay_modifies_frame_when_emotion_available():
     }
 
     output = run_pose._draw_emotion_overlay(frame.copy(), emotion, _FakeExtractor(calibrated=True))
+
+    assert output.shape == frame.shape
+    assert np.any(output != frame)
+
+
+def test_draw_ci_bbox_overlay_modifies_frame_when_ci_state_available():
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    ci_state = {
+        "left": 92.0,
+        "top": 40.0,
+        "right": 188.0,
+        "bottom": 196.0,
+        "center_x": 140.0,
+        "center_y": 118.0,
+        "width": 96.0,
+        "height": 156.0,
+        "area": 14976.0,
+        "reference_width": 130.0,
+        "reference_height": 180.0,
+        "reference_area": 23400.0,
+        "area_ratio": 0.64,
+        "calibrated": True,
+        "status": "live",
+    }
+
+    output = run_pose._draw_ci_bbox_overlay(
+        frame.copy(),
+        {"ci": 0.36},
+        _FakeExtractor(calibrated=True, ci_state=ci_state),
+    )
 
     assert output.shape == frame.shape
     assert np.any(output != frame)

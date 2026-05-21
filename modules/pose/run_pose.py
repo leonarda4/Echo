@@ -65,6 +65,11 @@ EMOTION_BOX_BORDER = (70, 70, 80)
 EMOTION_TEXT = (235, 235, 235)
 EMOTION_SUBTEXT = (185, 185, 190)
 EMOTION_BAR_BG = (55, 55, 60)
+CI_REFERENCE_BOX = (130, 130, 140)
+CI_SMALLER_BOX = (0, 165, 255)
+CI_EXPECTED_BOX = (110, 220, 150)
+CI_BIGGER_BOX = (255, 210, 90)
+CI_AREA_TOLERANCE = 0.10
 EMOTION_COLORS = {
     "anger": (80, 90, 255),
     "fear": (130, 180, 255),
@@ -359,6 +364,142 @@ def _ranked_emotion_scores(
         key=lambda item: item[1],
         reverse=True,
     )
+
+
+def _clip_pixel(value: float, upper: int) -> int:
+    return int(np.clip(round(float(value)), 0, max(0, upper)))
+
+
+def _ci_status_text_and_color(
+    ci_state: Mapping[str, object],
+) -> tuple[str, tuple[int, int, int]]:
+    if not bool(ci_state.get("calibrated", False)):
+        return f"Status: {ci_state.get('status', 'calibrating')}", EMOTION_SUBTEXT
+
+    area_ratio = float(ci_state.get("area_ratio", 1.0))
+    if area_ratio < 1.0 - CI_AREA_TOLERANCE:
+        return "Status: smaller than reference", CI_SMALLER_BOX
+    if area_ratio > 1.0 + CI_AREA_TOLERANCE:
+        return "Status: bigger than reference", CI_BIGGER_BOX
+    return "Status: within expected area", CI_EXPECTED_BOX
+
+
+def _draw_ci_bbox_overlay(
+    frame_bgr: np.ndarray,
+    effort: Optional[Mapping[str, float]],
+    extractor: LMAExtractor,
+) -> np.ndarray:
+    get_ci_state = getattr(extractor, "get_ci_overlay_state", None)
+    if not callable(get_ci_state):
+        return frame_bgr
+
+    ci_state = get_ci_state()
+    if not isinstance(ci_state, Mapping):
+        return frame_bgr
+
+    frame_height, frame_width = frame_bgr.shape[:2]
+    center_x = float(ci_state.get("center_x", 0.0))
+    center_y = float(ci_state.get("center_y", 0.0))
+    reference_width = float(ci_state.get("reference_width", 0.0))
+    reference_height = float(ci_state.get("reference_height", 0.0))
+
+    if reference_width > 0.0 and reference_height > 0.0:
+        ref_left = _clip_pixel(center_x - reference_width * 0.5, frame_width - 1)
+        ref_top = _clip_pixel(center_y - reference_height * 0.5, frame_height - 1)
+        ref_right = _clip_pixel(center_x + reference_width * 0.5, frame_width - 1)
+        ref_bottom = _clip_pixel(center_y + reference_height * 0.5, frame_height - 1)
+        cv2.rectangle(
+            frame_bgr,
+            (ref_left, ref_top),
+            (ref_right, ref_bottom),
+            CI_REFERENCE_BOX,
+            1,
+            cv2.LINE_AA,
+        )
+
+    live_color = _ci_status_text_and_color(ci_state)[1]
+    left = _clip_pixel(float(ci_state.get("left", 0.0)), frame_width - 1)
+    top = _clip_pixel(float(ci_state.get("top", 0.0)), frame_height - 1)
+    right = _clip_pixel(float(ci_state.get("right", 0.0)), frame_width - 1)
+    bottom = _clip_pixel(float(ci_state.get("bottom", 0.0)), frame_height - 1)
+    cv2.rectangle(frame_bgr, (left, top), (right, bottom), live_color, 2, cv2.LINE_AA)
+
+    panel_width = min(320, max(260, frame_width // 2))
+    panel_height = 112
+    panel_left = 16
+    panel_top = 16
+    panel_right = min(frame_width - 16, panel_left + panel_width)
+    panel_bottom = min(frame_height - 16, panel_top + panel_height)
+
+    overlay = frame_bgr.copy()
+    cv2.rectangle(overlay, (panel_left, panel_top), (panel_right, panel_bottom), EMOTION_BOX_BG, -1)
+    cv2.addWeighted(overlay, 0.78, frame_bgr, 0.22, 0.0, frame_bgr)
+    cv2.rectangle(frame_bgr, (panel_left, panel_top), (panel_right, panel_bottom), EMOTION_BOX_BORDER, 1)
+
+    status_text, status_color = _ci_status_text_and_color(ci_state)
+    area_ratio = float(ci_state.get("area_ratio", 1.0))
+    ci_value = (
+        float(effort["ci"])
+        if effort is not None and "ci" in effort
+        else max(0.0, 1.0 - min(area_ratio, 1.0))
+    )
+    metrics_text = (
+        f"CI {ci_value:.3f}  area {area_ratio:.2f}x ref"
+        if bool(ci_state.get("calibrated", False))
+        else f"Area {area_ratio:.2f}x of current ref"
+    )
+
+    cv2.putText(
+        frame_bgr,
+        "CI Bounding Box",
+        (panel_left + 12, panel_top + 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        EMOTION_TEXT,
+        2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame_bgr,
+        "Gray = calibration ref",
+        (panel_left + 12, panel_top + 50),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        EMOTION_SUBTEXT,
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame_bgr,
+        "Color = live body box",
+        (panel_left + 12, panel_top + 70),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        EMOTION_SUBTEXT,
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame_bgr,
+        status_text,
+        (panel_left + 12, panel_top + 90),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        status_color,
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame_bgr,
+        metrics_text,
+        (panel_left + 12, panel_top + 108),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        EMOTION_TEXT,
+        1,
+        cv2.LINE_AA,
+    )
+    return frame_bgr
 
 
 def _draw_emotion_overlay(
@@ -711,6 +852,7 @@ def _compose_output_frame(
     graph_history: dict[str, deque[tuple[int, Optional[float]]]],
     extractor: LMAExtractor,
 ) -> np.ndarray:
+    annotated_frame = _draw_ci_bbox_overlay(annotated_frame, effort, extractor)
     annotated_frame = _draw_emotion_overlay(annotated_frame, emotion, extractor)
     if not show_graph:
         return annotated_frame

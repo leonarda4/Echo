@@ -26,6 +26,17 @@ def _jitter_frame(n=33, rng=None):
     return _make_landmarks(xs, ys, vis=1.0)
 
 
+def _pose_frame(scale=1.0, center_x=0.5, center_y=0.5):
+    xs = []
+    ys = []
+    for idx in range(33):
+        col = (idx % 5) - 2
+        row = (idx // 5) - 3
+        xs.append(float(np.clip(center_x + col * 0.025 * scale, 0.05, 0.95)))
+        ys.append(float(np.clip(center_y + row * 0.03 * scale, 0.05, 0.95)))
+    return _make_landmarks(xs, ys, vis=1.0)
+
+
 def _finish_calibration(ex, frame=None, start_frame=0):
     frame = frame or _stationary_frame()
     for frame_index in range(start_frame, start_frame + ex.calibration_frames):
@@ -131,6 +142,31 @@ def test_calibration_stats_are_available_after_calibration():
         )
     ).issubset(stats.keys())
     assert all(len(value) == 2 for value in stats.values())
+
+
+def test_ci_overlay_state_tracks_live_box_against_reference():
+    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=3)
+
+    for frame_index in range(ex.calibration_frames):
+        assert ex.update(_pose_frame(scale=1.0), frame_index) is None
+
+    smaller_out = None
+    for frame_index in range(3, 8):
+        smaller_out = ex.update(_pose_frame(scale=0.7), frame_index)
+
+    smaller_state = ex.get_ci_overlay_state()
+    assert smaller_out is not None
+    assert smaller_state is not None
+    assert smaller_state["reference_area"] > 0.0
+    assert smaller_state["area_ratio"] < 1.0
+    assert smaller_out["ci"] > 0.0
+
+    for frame_index in range(8, 13):
+        ex.update(_pose_frame(scale=1.35), frame_index)
+
+    larger_state = ex.get_ci_overlay_state()
+    assert larger_state is not None
+    assert larger_state["area_ratio"] > 1.0
 
 
 def test_csv_logging_writes_all_signal_columns(tmp_path):

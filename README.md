@@ -30,6 +30,8 @@ Use a live camera and keep the graph updating in real time:
 python3 -m modules.pose.run_pose --camera 0 --graph
 ```
 
+The camera preview includes a CI overlay: a gray reference box from calibration and a color live box for the current pose. Orange means the body is more contracted than the reference area, green means it is within the expected range, and cyan means it has expanded beyond the calibration reference.
+
 At the start of a session, stand still briefly so M2 can detect stillness and collect its baseline before effort values go live.
 
 For video files, processed output is written under `data/processed/`:
