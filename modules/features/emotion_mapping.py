@@ -31,11 +31,17 @@ Design decisions
     and CI are the most validated (Castellano et al. 2007), so they get the
     most influence. Time and flow contribute but with lower weight.
 
-5.  Mean + peak summarisation.
-    Within the classification window, mean captures sustained quality and
-    90th-percentile captures expressive peaks. Both matter: a brief burst of
-    anger should register even if the rest of the window was calmer.
-    (Guo et al. 2022: peak features improve impulsive/sudden detection.)
+5.  Emotion-aware temporal summarisation.
+    High-energy emotions are defined by short bursts more than sustained
+    averages, while low-energy emotions need a steadier signal. The classifier
+    therefore uses per-emotion windows and per-emotion mean/peak blends.
+    Peak extraction uses a consistent 90th-percentile statistic so every
+    emotion is scored against the same notion of "expressive peak."
+
+6.  Hysteresis on output labels.
+    Once an emotion wins, brief ambiguous windows should not flip the label
+    immediately. A challenger either needs materially higher confidence or
+    several consecutive winning frames before the classifier switches.
 
 References
 ----------
@@ -46,7 +52,7 @@ Guo et al. 2022         - cross-frame features, temporal windows
 from __future__ import annotations
 
 from collections import deque
-from typing import Deque, Dict, Mapping, Optional
+from typing import Deque, Dict, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -74,8 +80,8 @@ EMOTION_PROTOTYPES: Dict[str, np.ndarray] = {
     "sadness":   np.array([0.20, 0.75, 0.15, 0.25], dtype=np.float32),
     "serenity":  np.array([0.25, 0.25, 0.20, 0.80], dtype=np.float32),
     "happiness": np.array([0.70, 0.20, 0.55, 0.75], dtype=np.float32),
-    "anger":     np.array([0.90, 0.25, 0.85, 0.25], dtype=np.float32),
-    "fear":      np.array([0.60, 0.75, 0.80, 0.20], dtype=np.float32),
+    "anger":     np.array([0.78, 0.25, 0.85, 0.25], dtype=np.float32),
+    "fear":      np.array([0.55, 0.75, 0.78, 0.20], dtype=np.float32),
     "determination": np.array([0.80, 0.35, 0.50, 0.35], dtype=np.float32),
 }
 EMOTION_NAMES = tuple(EMOTION_PROTOTYPES.keys())
@@ -87,11 +93,17 @@ EMOTION_NAMES = tuple(EMOTION_PROTOTYPES.keys())
 DIMENSION_WEIGHTS = np.array([0.35, 0.35, 0.15, 0.15], dtype=np.float32)
 
 # Classification window in frames.
-# At 30fps: 75 frames = 2.5 seconds.
-# This is the minimum duration of sustained movement that should
-# trigger a confident emotion label. Shorter windows are noisier;
-# longer windows are sluggish to respond to genuine changes.
-CLASSIFICATION_WINDOW = 75
+# Histories are stored at the maximum per-emotion window, then each emotion is
+# classified against its own recent slice of that history.
+WINDOW_BY_EMOTION: Dict[str, int] = {
+    "sadness": 90,
+    "serenity": 90,
+    "happiness": 75,
+    "anger": 45,
+    "fear": 45,
+    "determination": 60,
+}
+CLASSIFICATION_WINDOW = max(WINDOW_BY_EMOTION.values())
 
 # Softmax temperature.
 # Lower = more decisive (winner takes more). Higher = softer distribution.
@@ -103,11 +115,22 @@ SOFTMAX_TEMPERATURE = 0.12
 # Prevents spurious classifications during the first seconds.
 MIN_WINDOW_FRAMES = 20
 
-# Blend between mean (sustained quality) and peak (expressive extremes).
-# 0.65 mean + 0.35 peak: mean dominates but peaks register.
-MEAN_WEIGHT = 0.65
-PEAK_WEIGHT = 0.35
-PEAK_PERCENTILE = 90   # use 90th percentile as "peak" to avoid outlier locking
+# Blend between mean (sustained quality) and tail peak (expressive extremes).
+# High-energy emotions bias harder toward the tail statistics.
+SUMMARISATION_WEIGHTS: Dict[str, Tuple[float, float]] = {
+    "sadness": (0.80, 0.20),
+    "serenity": (0.80, 0.20),
+    "happiness": (0.65, 0.35),
+    "anger": (0.35, 0.65),
+    "fear": (0.40, 0.60),
+    "determination": (0.60, 0.40),
+}
+PEAK_PERCENTILE = 90
+
+# Output hysteresis.
+HYSTERESIS_FRAMES = 20
+IMMEDIATE_SWITCH_MULTIPLIER = 1.4
+HYSTERESIS_CONFIDENCE_DECAY = 0.95
 
 
 def _weighted_distance(point: np.ndarray, prototype: np.ndarray) -> float:
@@ -132,38 +155,112 @@ def _softmax(scores: np.ndarray, temperature: float) -> np.ndarray:
     return exp_scores / exp_scores.sum()
 
 
+def _normalize_scores(scores: Mapping[str, float]) -> Dict[str, float]:
+    normalized = {
+        name: float(scores[name])
+        for name in EMOTION_NAMES
+    }
+    total = sum(normalized.values())
+    if total <= 0.0:
+        uniform = 1.0 / max(len(normalized), 1)
+        return {
+            name: uniform
+            for name in normalized
+        }
+    return {
+        name: score / total
+        for name, score in normalized.items()
+    }
+
+
+def _score_emotions(
+    points_by_emotion: Mapping[str, np.ndarray],
+    temperature: float,
+) -> Tuple[Dict[str, float], str]:
+    raw_scores = np.array([
+        1.0 / (1.0 + _weighted_distance(points_by_emotion[name], EMOTION_PROTOTYPES[name]))
+        for name in EMOTION_NAMES
+    ], dtype=np.float64)
+    softmax_scores = _softmax(raw_scores, temperature)
+    scores = _normalize_scores({
+        name: float(score)
+        for name, score in zip(EMOTION_NAMES, softmax_scores)
+    })
+    best = max(scores, key=scores.get)
+    return scores, best
+
+
+def _point_payload(point: np.ndarray) -> Dict[str, float]:
+    return {
+        "weight": float(point[0]),
+        "ci": float(point[1]),
+        "time": float(point[2]),
+        "flow": float(point[3]),
+    }
+
+
+def _copy_result(result: Mapping[str, object]) -> Dict[str, object]:
+    copied = dict(result)
+    scores = result.get("scores")
+    if isinstance(scores, Mapping):
+        copied["scores"] = {
+            str(emotion): float(score)
+            for emotion, score in scores.items()
+        }
+    point = result.get("point")
+    if isinstance(point, Mapping):
+        copied["point"] = {
+            str(key): float(value)
+            for key, value in point.items()
+        }
+    points_by_emotion = result.get("points_by_emotion")
+    if isinstance(points_by_emotion, Mapping):
+        copied["points_by_emotion"] = {
+            str(emotion): {
+                str(key): float(value)
+                for key, value in point.items()
+            }
+            for emotion, point in points_by_emotion.items()
+            if isinstance(point, Mapping)
+        }
+    return copied
+
+
+def _decay_winner_scores(
+    scores: Mapping[str, float],
+    winner: str,
+    decay: float,
+) -> Dict[str, float]:
+    decayed = {
+        name: float(scores.get(name, 0.0))
+        for name in EMOTION_NAMES
+    }
+    if winner not in decayed:
+        return _normalize_scores(decayed)
+
+    runner_up = max(
+        (score for name, score in decayed.items() if name != winner),
+        default=0.0,
+    )
+    decayed[winner] = max(decayed[winner] * decay, runner_up + 1e-6)
+    return _normalize_scores(decayed)
+
+
 def _classify_point(
     point: np.ndarray,
     temperature: float = SOFTMAX_TEMPERATURE,
 ) -> Dict[str, object]:
     """Classify a single 4-D point in emotion space."""
-    raw_scores = np.array([
-        1.0 / (1.0 + _weighted_distance(point, proto))
-        for proto in EMOTION_PROTOTYPES.values()
-    ], dtype=np.float64)
-    softmax_scores = _softmax(raw_scores, temperature)
-    scores = {
-        name: float(score)
-        for name, score in zip(EMOTION_NAMES, softmax_scores)
-    }
-    total = sum(scores.values())
-    if total > 0.0:
-        scores = {
-            name: score / total
-            for name, score in scores.items()
-        }
-    best = max(scores, key=scores.get)
+    scores, best = _score_emotions(
+        {name: point for name in EMOTION_NAMES},
+        temperature=temperature,
+    )
 
     return {
         "emotion": best,
         "confidence": scores[best],
         "scores": scores,
-        "point": {
-            "weight": float(point[0]),
-            "ci": float(point[1]),
-            "time": float(point[2]),
-            "flow": float(point[3]),
-        },
+        "point": _point_payload(point),
     }
 
 
@@ -213,33 +310,163 @@ class EmotionClassifier:
         window: int = CLASSIFICATION_WINDOW,
         temperature: float = SOFTMAX_TEMPERATURE,
         min_frames: int = MIN_WINDOW_FRAMES,
+        window_by_emotion: Optional[Mapping[str, int]] = None,
+        summarisation_weights: Optional[Mapping[str, Tuple[float, float]]] = None,
+        hysteresis_frames: int = HYSTERESIS_FRAMES,
+        immediate_switch_multiplier: float = IMMEDIATE_SWITCH_MULTIPLIER,
+        confidence_decay: float = HYSTERESIS_CONFIDENCE_DECAY,
     ):
-        self._window      = window
+        self._window      = max(1, int(window))
         self._temperature = temperature
-        self._min_frames  = min_frames
+        self._min_frames  = max(1, int(min_frames))
+        self._hysteresis_frames = max(0, int(hysteresis_frames))
+        self._immediate_switch_multiplier = max(1.0, float(immediate_switch_multiplier))
+        self._confidence_decay = float(np.clip(confidence_decay, 0.0, 1.0))
+
+        base_windows = dict(WINDOW_BY_EMOTION)
+        if window_by_emotion is not None:
+            base_windows.update({
+                emotion: int(size)
+                for emotion, size in window_by_emotion.items()
+                if emotion in EMOTION_NAMES
+            })
+        self._window_by_emotion = {
+            emotion: max(1, min(self._window, int(base_windows.get(emotion, self._window))))
+            for emotion in EMOTION_NAMES
+        }
+
+        base_weights = dict(SUMMARISATION_WEIGHTS)
+        if summarisation_weights is not None:
+            base_weights.update({
+                emotion: weights
+                for emotion, weights in summarisation_weights.items()
+                if emotion in EMOTION_NAMES
+            })
+        self._summarisation_weights = {
+            emotion: self._normalize_summary_weights(base_weights[emotion])
+            for emotion in EMOTION_NAMES
+        }
 
         # One deque per feature dimension
-        self._weight_hist: Deque[float] = deque(maxlen=window)
-        self._ci_hist:     Deque[float] = deque(maxlen=window)
-        self._time_hist:   Deque[float] = deque(maxlen=window)
-        self._flow_hist:   Deque[float] = deque(maxlen=window)
+        self._weight_hist: Deque[float] = deque(maxlen=self._window)
+        self._ci_hist:     Deque[float] = deque(maxlen=self._window)
+        self._time_hist:   Deque[float] = deque(maxlen=self._window)
+        self._flow_hist:   Deque[float] = deque(maxlen=self._window)
+
+        self._current_emotion: Optional[str] = None
+        self._current_result: Optional[Dict[str, object]] = None
+        self._challenger_emotion: Optional[str] = None
+        self._challenger_frames = 0
 
     def reset(self) -> None:
         self._weight_hist.clear()
         self._ci_hist.clear()
         self._time_hist.clear()
         self._flow_hist.clear()
+        self._current_emotion = None
+        self._current_result = None
+        self._challenger_emotion = None
+        self._challenger_frames = 0
 
-    def _summarise(self, history: Deque[float]) -> float:
-        """
-        Summarise a feature history as a blend of mean and peak.
-        Mean captures sustained quality; peak captures expressive extremes.
-        (Guo et al. 2022: cross-frame statistics improve classification.)
-        """
-        arr = np.array(history, dtype=np.float32)
+    @staticmethod
+    def _normalize_summary_weights(weights: Tuple[float, float]) -> Tuple[float, float]:
+        mean_weight = max(0.0, float(weights[0]))
+        peak_weight = max(0.0, float(weights[1]))
+        total = mean_weight + peak_weight
+        if total <= 0.0:
+            return 0.5, 0.5
+        return mean_weight / total, peak_weight / total
+
+    @staticmethod
+    def _history_array(history: Deque[float]) -> np.ndarray:
+        return np.fromiter(history, dtype=np.float32)
+
+    @staticmethod
+    def _summarise_array(
+        arr: np.ndarray,
+        *,
+        mean_weight: float,
+        peak_weight: float,
+        percentile: int,
+    ) -> float:
         mean = float(np.mean(arr))
-        peak = float(np.percentile(arr, PEAK_PERCENTILE))
-        return MEAN_WEIGHT * mean + PEAK_WEIGHT * peak
+        peak = float(np.percentile(arr, percentile))
+        return mean_weight * mean + peak_weight * peak
+
+    def _effective_point(
+        self,
+        emotion: str,
+        histories: Mapping[str, np.ndarray],
+    ) -> np.ndarray:
+        window_size = self._window_by_emotion[emotion]
+        mean_weight, peak_weight = self._summarisation_weights[emotion]
+        point = []
+        for key in ("weight", "ci", "time", "flow"):
+            arr = histories[key][-window_size:]
+            point.append(self._summarise_array(
+                arr,
+                mean_weight=mean_weight,
+                peak_weight=peak_weight,
+                percentile=PEAK_PERCENTILE,
+            ))
+        return np.array(point, dtype=np.float32)
+
+    def _accept_result(self, result: Mapping[str, object]) -> Dict[str, object]:
+        accepted = _copy_result(result)
+        self._current_result = accepted
+        self._current_emotion = str(accepted["emotion"])
+        self._challenger_emotion = None
+        self._challenger_frames = 0
+        return _copy_result(accepted)
+
+    def _hold_current_result(self, candidate: Mapping[str, object]) -> Dict[str, object]:
+        if self._current_result is None or self._current_emotion is None:
+            return self._accept_result(candidate)
+
+        held = _copy_result(self._current_result)
+        scores = held.get("scores")
+        if isinstance(scores, Mapping):
+            decayed_scores = _decay_winner_scores(
+                scores,
+                winner=self._current_emotion,
+                decay=self._confidence_decay,
+            )
+            held["scores"] = decayed_scores
+            held["confidence"] = decayed_scores[self._current_emotion]
+
+        held["emotion"] = self._current_emotion
+        held["candidate_emotion"] = str(candidate.get("emotion"))
+        held["candidate_confidence"] = float(candidate.get("confidence", 0.0))
+        self._current_result = _copy_result(held)
+        return held
+
+    def _apply_hysteresis(self, result: Mapping[str, object]) -> Dict[str, object]:
+        if self._current_result is None or self._current_emotion is None:
+            return self._accept_result(result)
+
+        emotion = str(result["emotion"])
+        confidence = float(result.get("confidence", 0.0))
+        current_confidence = float(self._current_result.get("confidence", 0.0))
+
+        if emotion == self._current_emotion:
+            return self._accept_result(result)
+
+        if confidence >= current_confidence * self._immediate_switch_multiplier:
+            return self._accept_result(result)
+
+        if self._hysteresis_frames == 0:
+            return self._accept_result(result)
+
+        if emotion == self._challenger_emotion:
+            self._challenger_frames += 1
+        else:
+            self._challenger_emotion = emotion
+            self._challenger_frames = 1
+
+        if self._challenger_frames >= self._hysteresis_frames:
+            return self._accept_result(result)
+
+        return self._hold_current_result(result)
 
     def update(
         self,
@@ -260,7 +487,12 @@ class EmotionClassifier:
             emotion    : str   — winning emotion label
             confidence : float — softmax score of the winner (0-1)
             scores     : dict  — softmax score per emotion
-            point      : dict  — the (weight, ci, time, flow) point classified
+            point      : dict  — the winning emotion's effective
+                                 (weight, ci, time, flow) point
+            points_by_emotion : dict — effective point used for each emotion
+            candidate_emotion / candidate_confidence :
+                                 present when hysteresis is holding the
+                                 previous label against a challenger
         """
         # Accumulate history
         self._weight_hist.append(float(lma.get("weight", 0.5)))
@@ -271,12 +503,27 @@ class EmotionClassifier:
         if len(self._weight_hist) < self._min_frames:
             return None
 
-        # Summarise each dimension over the window
-        w_eff = self._summarise(self._weight_hist)
-        c_eff = self._summarise(self._ci_hist)
-        t_eff = self._summarise(self._time_hist)
-        f_eff = self._summarise(self._flow_hist)
+        histories = {
+            "weight": self._history_array(self._weight_hist),
+            "ci": self._history_array(self._ci_hist),
+            "time": self._history_array(self._time_hist),
+            "flow": self._history_array(self._flow_hist),
+        }
+        points_by_emotion = {
+            emotion: self._effective_point(emotion, histories)
+            for emotion in EMOTION_NAMES
+        }
+        scores, best = _score_emotions(points_by_emotion, temperature=self._temperature)
+        point_payloads = {
+            emotion: _point_payload(point)
+            for emotion, point in points_by_emotion.items()
+        }
+        result = {
+            "emotion": best,
+            "confidence": scores[best],
+            "scores": scores,
+            "point": dict(point_payloads[best]),
+            "points_by_emotion": point_payloads,
+        }
 
-        point = np.array([w_eff, c_eff, t_eff, f_eff], dtype=np.float32)
-
-        return _classify_point(point, temperature=self._temperature)
+        return self._apply_hysteresis(result)

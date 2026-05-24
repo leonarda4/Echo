@@ -64,3 +64,184 @@ def test_windowed_classifier_returns_determination_for_matching_history():
     assert result is not None
     assert result["emotion"] == "determination"
     assert math.isclose(sum(result["scores"].values()), 1.0, rel_tol=1e-9)
+
+
+def test_windowed_classifier_preserves_anger_over_brief_rest_frames():
+    anger = EMOTION_PROTOTYPES["anger"]
+    classifier = EmotionClassifier(
+        window=10,
+        min_frames=5,
+        hysteresis_frames=0,
+        window_by_emotion={emotion: 5 for emotion in EMOTION_PROTOTYPES},
+    )
+
+    frames = [
+        {
+            "weight": float(anger[0]),
+            "ci": float(anger[1]),
+            "time": float(anger[2]),
+            "flow": float(anger[3]),
+        },
+        {
+            "weight": float(anger[0]),
+            "ci": float(anger[1]),
+            "time": float(anger[2]),
+            "flow": float(anger[3]),
+        },
+        {"weight": 0.18, "ci": 0.28, "time": 0.20, "flow": 0.48},
+        {"weight": 0.18, "ci": 0.28, "time": 0.20, "flow": 0.48},
+        {"weight": 0.18, "ci": 0.28, "time": 0.20, "flow": 0.48},
+    ]
+
+    result = None
+    for frame in frames:
+        result = classifier.update(frame)
+
+    assert result is not None
+    assert result["emotion"] == "anger"
+    assert result["points_by_emotion"]["anger"]["weight"] > result["points_by_emotion"]["happiness"]["weight"]
+    assert result["scores"]["anger"] > result["scores"]["happiness"]
+
+
+def test_hysteresis_requires_a_persistent_challenger_before_switching():
+    windows = {
+        emotion: 1
+        for emotion in EMOTION_PROTOTYPES
+    }
+    anger = EMOTION_PROTOTYPES["anger"]
+    happiness = EMOTION_PROTOTYPES["happiness"]
+    classifier = EmotionClassifier(
+        window=1,
+        min_frames=1,
+        hysteresis_frames=3,
+        immediate_switch_multiplier=10.0,
+        window_by_emotion=windows,
+    )
+
+    anger_frame = {
+        "weight": float(anger[0]),
+        "ci": float(anger[1]),
+        "time": float(anger[2]),
+        "flow": float(anger[3]),
+    }
+    happiness_frame = {
+        "weight": float(happiness[0]),
+        "ci": float(happiness[1]),
+        "time": float(happiness[2]),
+        "flow": float(happiness[3]),
+    }
+
+    seed = classifier.update(anger_frame)
+    first = classifier.update(happiness_frame)
+    second = classifier.update(happiness_frame)
+    third = classifier.update(happiness_frame)
+
+    assert seed is not None
+    assert seed["emotion"] == "anger"
+    assert first is not None
+    assert second is not None
+    assert third is not None
+    assert first["emotion"] == "anger"
+    assert second["emotion"] == "anger"
+    assert first["candidate_emotion"] == "happiness"
+    assert second["candidate_emotion"] == "happiness"
+    assert third["emotion"] == "happiness"
+
+
+def test_windowed_classifier_uses_emotion_specific_window_lengths():
+    classifier = EmotionClassifier(
+        window=6,
+        min_frames=6,
+        hysteresis_frames=0,
+        window_by_emotion={
+            "anger": 3,
+            "happiness": 6,
+        },
+    )
+
+    frames = [
+        {"weight": 0.20, "ci": 0.25, "time": 0.85, "flow": 0.25},
+        {"weight": 0.20, "ci": 0.25, "time": 0.85, "flow": 0.25},
+        {"weight": 0.20, "ci": 0.25, "time": 0.85, "flow": 0.25},
+        {"weight": 0.78, "ci": 0.25, "time": 0.85, "flow": 0.25},
+        {"weight": 0.78, "ci": 0.25, "time": 0.85, "flow": 0.25},
+        {"weight": 0.78, "ci": 0.25, "time": 0.85, "flow": 0.25},
+    ]
+
+    result = None
+    for frame in frames:
+        result = classifier.update(frame)
+
+    assert result is not None
+    assert result["emotion"] == "anger"
+    assert result["points_by_emotion"]["anger"]["weight"] > result["points_by_emotion"]["happiness"]["weight"]
+
+
+def test_windowed_classifier_uses_consistent_peak_percentile_across_emotions():
+    shared_weights = {
+        emotion: (0.5, 0.5)
+        for emotion in EMOTION_PROTOTYPES
+    }
+    shared_windows = {
+        emotion: 4
+        for emotion in EMOTION_PROTOTYPES
+    }
+    classifier = EmotionClassifier(
+        window=4,
+        min_frames=4,
+        hysteresis_frames=0,
+        window_by_emotion=shared_windows,
+        summarisation_weights=shared_weights,
+    )
+
+    frames = [
+        {"weight": 0.78, "ci": 0.25, "time": 0.85, "flow": 0.25},
+        {"weight": 0.78, "ci": 0.25, "time": 0.85, "flow": 0.75},
+        {"weight": 0.78, "ci": 0.25, "time": 0.85, "flow": 0.75},
+        {"weight": 0.78, "ci": 0.25, "time": 0.85, "flow": 0.75},
+    ]
+
+    result = None
+    for frame in frames:
+        result = classifier.update(frame)
+
+    assert result is not None
+    assert math.isclose(result["points_by_emotion"]["anger"]["flow"], 0.6875, rel_tol=1e-9)
+    assert math.isclose(
+        result["points_by_emotion"]["anger"]["flow"],
+        result["points_by_emotion"]["happiness"]["flow"],
+        rel_tol=1e-9,
+    )
+
+
+def test_windowed_classifier_applies_hysteresis_before_switching():
+    anger = {
+        "weight": float(EMOTION_PROTOTYPES["anger"][0]),
+        "ci": float(EMOTION_PROTOTYPES["anger"][1]),
+        "time": float(EMOTION_PROTOTYPES["anger"][2]),
+        "flow": float(EMOTION_PROTOTYPES["anger"][3]),
+    }
+    happiness = {
+        "weight": float(EMOTION_PROTOTYPES["happiness"][0]),
+        "ci": float(EMOTION_PROTOTYPES["happiness"][1]),
+        "time": float(EMOTION_PROTOTYPES["happiness"][2]),
+        "flow": float(EMOTION_PROTOTYPES["happiness"][3]),
+    }
+    classifier = EmotionClassifier(
+        window=1,
+        min_frames=1,
+        hysteresis_frames=2,
+        immediate_switch_multiplier=10.0,
+    )
+
+    first = classifier.update(anger)
+    second = classifier.update(happiness)
+    third = classifier.update(happiness)
+
+    assert first is not None
+    assert second is not None
+    assert third is not None
+    assert first["emotion"] == "anger"
+    assert second["emotion"] == "anger"
+    assert second["candidate_emotion"] == "happiness"
+    assert third["emotion"] == "happiness"

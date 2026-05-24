@@ -24,7 +24,12 @@ import mediapipe as mp
 import numpy as np
 
 from modules.features import EmotionClassifier, LMAExtractor, classify_emotion_soft
-from modules.pose.visualization import EmotionVisualizer
+from modules.pose.live_screen import (
+    LIVE_SCREEN_DEFAULT_HOST,
+    LIVE_SCREEN_DEFAULT_PORT,
+    LiveScreenServer,
+)
+from modules.pose.soundscapes import EmotionSoundscapes
 
 GRAPH_KEYS = ("weight", "ci", "time", "flow")
 GRAPH_LABELS = {
@@ -57,8 +62,6 @@ EMOTION_BOX_BORDER = (70, 70, 80)
 EMOTION_TEXT = (235, 235, 235)
 EMOTION_SUBTEXT = (185, 185, 190)
 EMOTION_BAR_BG = (55, 55, 60)
-VISUAL_BOX_BG = (14, 14, 18)
-VISUAL_BOX_BORDER = (70, 70, 80)
 CI_REFERENCE_BOX = (130, 130, 140)
 CI_SMALLER_BOX = (0, 165, 255)
 CI_EXPECTED_BOX = (110, 220, 150)
@@ -133,6 +136,7 @@ class _LiveVisualPublisher:
         emotion: Optional[Mapping[str, object]],
         effort: Optional[Mapping[str, float]],
         extractor: LMAExtractor,
+        soundscape: Optional[Mapping[str, object]] = None,
     ) -> None:
         emotion_label = None
         if emotion is not None and emotion.get("emotion") is not None:
@@ -157,6 +161,8 @@ class _LiveVisualPublisher:
         }
         if effort is not None:
             payload["effort"] = dict(effort)
+        if soundscape is not None:
+            payload["soundscape"] = dict(soundscape)
 
         try:
             self._post_payload(payload)
@@ -725,8 +731,8 @@ def _build_feature_record(
     landmarks: list[Landmark],
     effort: Optional[dict[str, float]],
     emotion: Optional[dict[str, object]],
-    visualization: Optional[dict[str, object]],
     extractor: LMAExtractor,
+    soundscape: Optional[dict[str, object]] = None,
 ) -> dict[str, object]:
     return {
         "frame_index": frame_index,
@@ -735,7 +741,7 @@ def _build_feature_record(
         "calibrated": extractor.is_calibrated(),
         "effort": effort,
         "emotion": emotion,
-        "visualization": visualization,
+        "soundscape": soundscape,
     }
 
 
@@ -747,7 +753,7 @@ def _write_features_json(
     width: int,
     height: int,
     calibration_frames: int,
-    visualization_presets: Mapping[str, object],
+    soundscape_presets: Mapping[str, object],
     frames: list[dict[str, object]],
 ) -> None:
     features_path.parent.mkdir(parents=True, exist_ok=True)
@@ -762,7 +768,7 @@ def _write_features_json(
             "height": height,
         },
         "calibration_frames": calibration_frames,
-        "visualization_presets": dict(visualization_presets),
+        "soundscape_presets": dict(soundscape_presets),
         "frames": frames,
     }
     with features_path.open("w", encoding="utf-8") as handle:
@@ -939,79 +945,6 @@ def _draw_graph_panel(
     return panel
 
 
-def _draw_visualization_overlay(
-    frame_bgr: np.ndarray,
-    emotion_result: Optional[Mapping[str, object]],
-    timestamp_ms: int,
-    visualizer: EmotionVisualizer,
-    extractor: LMAExtractor,
-) -> np.ndarray:
-    panel_width = min(300, max(224, frame_bgr.shape[1] // 3))
-    art_size = panel_width - 24
-    panel_height = art_size + 78
-    panel_left = max(16, frame_bgr.shape[1] - panel_width - 16)
-    panel_top = max(16, frame_bgr.shape[0] - panel_height - 16)
-    panel_right = panel_left + panel_width
-    panel_bottom = min(frame_bgr.shape[0] - 16, panel_top + panel_height)
-    art_right = panel_right - 12
-    art_left = panel_left + 12
-    art_top = panel_top + 34
-    art_bottom = min(panel_bottom - 44, art_top + art_size)
-    art_width = max(32, art_right - art_left)
-    art_height = max(32, art_bottom - art_top)
-
-    overlay = frame_bgr.copy()
-    cv2.rectangle(overlay, (panel_left, panel_top), (panel_right, panel_bottom), VISUAL_BOX_BG, -1)
-    cv2.addWeighted(overlay, 0.84, frame_bgr, 0.16, 0.0, frame_bgr)
-    cv2.rectangle(frame_bgr, (panel_left, panel_top), (panel_right, panel_bottom), VISUAL_BOX_BORDER, 1)
-
-    cv2.putText(
-        frame_bgr,
-        "Live Visual",
-        (panel_left + 12, panel_top + 22),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.56,
-        EMOTION_TEXT,
-        2,
-        cv2.LINE_AA,
-    )
-
-    preview = visualizer.render(emotion_result, timestamp_ms, art_width, art_height)
-    frame_bgr[art_top:art_bottom, art_left:art_right] = preview
-    cv2.rectangle(frame_bgr, (art_left, art_top), (art_right, art_bottom), VISUAL_BOX_BORDER, 1)
-
-    preset_state = visualizer.describe_active_preset(emotion_result)
-    if preset_state is None:
-        status_text = "Calibrating preset selection..." if not extractor.is_calibrated() else "Waiting for emotion window..."
-        detail_text = extractor.get_status()
-    else:
-        status_text = f"{str(preset_state['emotion']).title()}  conf {float(preset_state['confidence']):.3f}"
-        preset_name = str(preset_state["preset_name"])
-        detail_text = preset_name if len(preset_name) <= 34 else f"{preset_name[:31]}..."
-
-    cv2.putText(
-        frame_bgr,
-        status_text,
-        (panel_left + 12, panel_bottom - 24),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.44,
-        EMOTION_TEXT if preset_state is not None else EMOTION_SUBTEXT,
-        1,
-        cv2.LINE_AA,
-    )
-    cv2.putText(
-        frame_bgr,
-        detail_text,
-        (panel_left + 12, panel_bottom - 8),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.42,
-        EMOTION_SUBTEXT,
-        1,
-        cv2.LINE_AA,
-    )
-    return frame_bgr
-
-
 def _compose_output_frame(
     annotated_frame: np.ndarray,
     show_graph: bool,
@@ -1022,19 +955,9 @@ def _compose_output_frame(
     emotion: Optional[dict[str, object]],
     graph_history: dict[str, deque[tuple[int, Optional[float]]]],
     extractor: LMAExtractor,
-    visualizer: EmotionVisualizer,
-    show_visual_overlay: bool,
 ) -> np.ndarray:
     annotated_frame = _draw_ci_bbox_overlay(annotated_frame, effort, extractor)
     annotated_frame = _draw_emotion_overlay(annotated_frame, emotion, extractor)
-    if show_visual_overlay:
-        annotated_frame = _draw_visualization_overlay(
-            annotated_frame,
-            emotion,
-            timestamp_ms,
-            visualizer,
-            extractor,
-        )
     if not show_graph:
         return annotated_frame
 
@@ -1050,6 +973,27 @@ def _compose_output_frame(
     return cv2.hconcat([annotated_frame, graph_panel])
 
 
+def _publish_live_screen_state(
+    live_screen_server: Optional[LiveScreenServer],
+    timestamp_ms: int,
+    emotion: Optional[Mapping[str, object]],
+    effort: Optional[dict[str, float]],
+    soundscape: Optional[dict[str, object]],
+    extractor: LMAExtractor,
+) -> None:
+    if live_screen_server is None or not live_screen_server.should_publish(timestamp_ms):
+        return
+
+    live_screen_server.publish_state(
+        timestamp_ms,
+        emotion,
+        effort,
+        soundscape,
+        status=extractor.get_status(),
+        calibrated=extractor.is_calibrated(),
+    )
+
+
 def run(
     video_path: Optional[Path] = None,
     camera_index: Optional[int] = None,
@@ -1061,6 +1005,9 @@ def run(
     live_visual_tab_url: Optional[str] = None,
     live_visual_state_url: Optional[str] = None,
     open_live_visual_tab: bool = False,
+    open_live_screen: bool = False,
+    live_screen_host: str = LIVE_SCREEN_DEFAULT_HOST,
+    live_screen_port: int = LIVE_SCREEN_DEFAULT_PORT,
 ) -> None:
     source = _resolve_input_source(video_path, camera_index)
     if source.file_path is not None and not source.file_path.exists():
@@ -1091,7 +1038,7 @@ def run(
 
     extractor = LMAExtractor(frame_width=width, frame_height=height)
     emotion_classifier = EmotionClassifier()
-    visualizer = EmotionVisualizer()
+    soundscapes = EmotionSoundscapes()
     live_visual_publisher = (
         _LiveVisualPublisher(
             state_url=live_visual_state_url,
@@ -1101,7 +1048,15 @@ def run(
         if live_visual_state_url is not None
         else None
     )
-    show_visual_overlay = live_visual_publisher is None
+    live_screen_server = (
+        LiveScreenServer(
+            host=live_screen_host,
+            port=live_screen_port,
+            open_browser=open_live_screen,
+        )
+        if open_live_screen
+        else None
+    )
     feature_frames: Optional[list[dict[str, object]]] = [] if features_path is not None else None
     graph_history = {key: deque() for key in GRAPH_KEYS}
     interrupted = False
@@ -1111,6 +1066,9 @@ def run(
     try:
         if live_visual_publisher is not None:
             live_visual_publisher.maybe_open_tab()
+        if live_screen_server is not None:
+            live_screen_server.start()
+            print(f"Live screen: {live_screen_server.page_url}")
         if _has_legacy_solutions():
             mp_pose = mp.solutions.pose
             frame_idx = 0
@@ -1138,9 +1096,23 @@ def run(
                     landmarks = extract_landmarks_legacy(results)
                     effort = extractor.update(landmarks, frame_idx)
                     emotion = _classify_emotion(effort, classifier=emotion_classifier)
-                    visualization = visualizer.describe_active_preset(emotion)
+                    soundscape = soundscapes.resolve_active_preset(emotion)
                     if live_visual_publisher is not None:
-                        live_visual_publisher.publish(timestamp_ms, emotion, effort, extractor)
+                        live_visual_publisher.publish(
+                            timestamp_ms,
+                            emotion,
+                            effort,
+                            extractor,
+                            soundscape=soundscape,
+                        )
+                    _publish_live_screen_state(
+                        live_screen_server,
+                        timestamp_ms,
+                        emotion,
+                        effort,
+                        soundscape,
+                        extractor,
+                    )
                     if feature_frames is not None:
                         feature_frames.append(
                             _build_feature_record(
@@ -1149,8 +1121,8 @@ def run(
                                 landmarks,
                                 effort,
                                 emotion,
-                                visualization,
                                 extractor,
+                                soundscape=soundscape,
                             )
                         )
                     _append_graph_history(graph_history, timestamp_ms, effort)
@@ -1166,8 +1138,6 @@ def run(
                         emotion,
                         graph_history,
                         extractor,
-                        visualizer,
-                        show_visual_overlay,
                     )
                     if writer is not None:
                         writer.write(output_frame)
@@ -1212,9 +1182,23 @@ def run(
                     landmarks = extract_landmarks_tasks(results)
                     effort = extractor.update(landmarks, frame_idx)
                     emotion = _classify_emotion(effort, classifier=emotion_classifier)
-                    visualization = visualizer.describe_active_preset(emotion)
+                    soundscape = soundscapes.resolve_active_preset(emotion)
                     if live_visual_publisher is not None:
-                        live_visual_publisher.publish(timestamp_ms, emotion, effort, extractor)
+                        live_visual_publisher.publish(
+                            timestamp_ms,
+                            emotion,
+                            effort,
+                            extractor,
+                            soundscape=soundscape,
+                        )
+                    _publish_live_screen_state(
+                        live_screen_server,
+                        timestamp_ms,
+                        emotion,
+                        effort,
+                        soundscape,
+                        extractor,
+                    )
                     if feature_frames is not None:
                         feature_frames.append(
                             _build_feature_record(
@@ -1223,8 +1207,8 @@ def run(
                                 landmarks,
                                 effort,
                                 emotion,
-                                visualization,
                                 extractor,
+                                soundscape=soundscape,
                             )
                         )
                     _append_graph_history(graph_history, timestamp_ms, effort)
@@ -1240,8 +1224,6 @@ def run(
                         emotion,
                         graph_history,
                         extractor,
-                        visualizer,
-                        show_visual_overlay,
                     )
                     if writer is not None:
                         writer.write(output_frame)
@@ -1263,6 +1245,8 @@ def run(
             writer.release()
         if live_visual_publisher is not None:
             live_visual_publisher.close()
+        if live_screen_server is not None:
+            live_screen_server.close()
         if features_path is not None and feature_frames is not None:
             _write_features_json(
                 features_path,
@@ -1272,7 +1256,7 @@ def run(
                 width,
                 height,
                 extractor.calibration_frames,
-                visualizer.available_presets(),
+                soundscapes.available_presets(),
                 feature_frames,
             )
         if display:
@@ -1351,7 +1335,40 @@ def parse_args() -> argparse.Namespace:
             f"Default when visual tab streaming is enabled: {LIVE_VISUAL_STATE_URL}"
         ),
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--screen",
+        action="store_true",
+        help=(
+            "Launch Echo's built-in browser screen for emotion, motion, and sound, "
+            "and open it automatically."
+        ),
+    )
+    parser.add_argument(
+        "--screen-host",
+        type=str,
+        default=LIVE_SCREEN_DEFAULT_HOST,
+        help=(
+            "Host interface for the built-in live screen server. "
+            f"Default: {LIVE_SCREEN_DEFAULT_HOST}"
+        ),
+    )
+    parser.add_argument(
+        "--screen-port",
+        type=int,
+        default=LIVE_SCREEN_DEFAULT_PORT,
+        help=(
+            "Port for the built-in live screen server. Use 0 to auto-pick a free port. "
+            f"Default: {LIVE_SCREEN_DEFAULT_PORT}"
+        ),
+    )
+    args = parser.parse_args()
+    if args.screen and (
+        args.visual_tab
+        or args.visual_tab_url is not None
+        or args.visual_state_url is not None
+    ):
+        parser.error("--screen cannot be combined with --visual-tab or visual tab URL overrides.")
+    return args
 
 
 def main() -> None:
@@ -1375,6 +1392,9 @@ def main() -> None:
         live_visual_tab_url=live_visual_tab_url,
         live_visual_state_url=live_visual_state_url,
         open_live_visual_tab=open_live_visual_tab,
+        open_live_screen=args.screen,
+        live_screen_host=args.screen_host,
+        live_screen_port=args.screen_port,
     )
 
 

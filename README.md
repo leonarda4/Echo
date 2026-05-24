@@ -30,7 +30,15 @@ Use a live camera and keep the graph updating in real time:
 python3 -m modules.pose.run_pose --camera 0 --graph
 ```
 
-The camera preview includes a CI overlay, an emotion readout, and a live visual panel that switches between bundled emotion presets in real time. Those presets are taken from the first preset in each emotion tab of the supplied `tabs-content.json`, with `joy` normalized to `happiness`.
+The camera preview includes a CI overlay and an emotion readout. The exact live visuals now run only in the browser-based `EmotionalNoisePortable` fullscreen tab from `The noise lab`.
+
+To launch a single built-in browser screen for emotion, motion, and sound:
+
+```bash
+python3 -m modules.pose.run_pose --camera 0 --graph --screen
+```
+
+That starts a small local server, opens `http://127.0.0.1:8765/echo-screen`, and drives one fullscreen page with the exact WebGL visual preset renderer plus the live soundscape. The only on-screen prompt is a one-time tap-to-unlock audio hint because browser autoplay is blocked by default.
 
 To drive the exact browser-based preset renderer from `The noise lab` in a separate tab, start that app first:
 
@@ -45,7 +53,7 @@ Then run Echo with:
 ./.venv311/bin/python -m modules.pose.run_pose --camera 0 --graph --visual-tab
 ```
 
-That opens `http://127.0.0.1:5174/echo-live` in a new browser tab and streams live classifier output to it. When `--visual-tab` is enabled, the in-window approximation is suppressed so the browser tab is the authoritative visual.
+That opens `http://127.0.0.1:5174/echo-live` in a new browser tab and streams live classifier output to it. This is the only live visual renderer Echo uses now.
 
 The CI overlay uses a gray reference box from calibration and a color live box for the current pose. Orange means the body is more contracted than the reference area, green means it is within the expected range, and cyan means it has expanded beyond the calibration reference.
 
@@ -58,8 +66,8 @@ For video files, processed output is written under `data/processed/`:
 
 The exported features JSON now also includes:
 
-- `visualization_presets`: the bundled preset catalogue used by the live renderer
-- `frames[*].visualization`: the active preset selected for that frame, when an emotion is available
+- `soundscape_presets`: the bundled soundscape catalogue aligned with the current Atmospheric Soundscapes app defaults
+- `frames[*].soundscape`: the active soundscape payload for that frame, including defaults, parts, and point controls
 
 To override the JSON path:
 
@@ -86,7 +94,7 @@ The lightweight MediaPipe pose model is kept in the repo and the script can also
 ## Tests
 
 ```bash
-python3 -m pytest modules/features/tests
+python3 -m pytest modules/pose/tests
 ```
 
 ## Notes

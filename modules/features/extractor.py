@@ -18,6 +18,8 @@ Laban Effort dimensions produced:
 weight  : strong (1) ↔ light (0)
           Proxy: QoM (active force) blended with static tension (held force).
           Static tension captures heavy stillness that QoM misses.
+          Normalised via calibration-relative sigmoid — stable against
+          the person's neutral baseline, not their recent activity peak.
 
 time    : sudden (1) ↔ sustained (0)
           Proxy: impulsiveness (variance of distal-joint speed over 20 frames)
@@ -31,7 +33,18 @@ flow    : free (1) ↔ bound (0)
           Proxy: fluency (inverse jerk, captures free/continuous quality)
           blended with an inverted bound-flow ratio (fraction of frames where
           acceleration opposes velocity = active braking = bound flow).
-          This separates flow from weight correctly.
+          Normalised via calibration-relative sigmoid — same rationale as weight.
+
+Normalisation note
+------------------
+All four Laban dimensions use calibration-relative sigmoid normalisation.
+Rolling percentile normalisation was previously used for weight and flow but
+caused a systematic bias: after sustained high-energy activity, the rolling
+window recalibrated upward so that even moderately calm movement read as
+sadness-like (low weight, low flow). Calibration-relative normalisation is
+stable — it always measures against the neutral standing baseline captured
+at session start, so the absolute emotional character of a movement is
+preserved regardless of what came before it.
 
 Additional:
 qom, fluency, impulsiveness, vel_var, directness, ci,
@@ -44,13 +57,12 @@ import csv
 import os
 from collections import deque
 from dataclasses import dataclass
-from math import exp, sqrt
+from math import exp
 from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
 CALIBRATION_FRAMES = 30
-ROLLING_WINDOW_FRAMES = 300
 RAW_SIGNAL_KEYS = (
     "weight",
     "time",
@@ -369,28 +381,12 @@ def _normalize_calib(key: str, value: float, calib_stats: Dict[str, Tuple[float,
     return float(_sigmoid(z))
 
 
-def _normalize_rolling(value: float, window: Deque[float]) -> float:
-    """
-    Min-max normalisation against 5th-95th percentile of recent history.
-    Adapts to the current activity level rather than the calibration baseline.
-    Used for signals that drift significantly over a session.
-    """
-    if len(window) < 10:
-        return 0.5
-    arr = np.array(window, dtype=np.float32)
-    low  = float(np.percentile(arr, 5))
-    high = float(np.percentile(arr, 95))
-    if high - low < 1e-6:
-        return 0.5
-    return float(np.clip((value - low) / (high - low), 0.0, 1.0))
-
-
 class LMAExtractor:
     """
     Extracts Laban Movement Analysis Effort dimensions from a stream of
     MediaPipe pose landmarks.
 
-    Outputs (all normalised to [0, 1]):
+    Outputs (all normalised to [0, 1] via calibration-relative sigmoid):
         weight  - strong (1) ↔ light (0)
         time    - sudden (1) ↔ sustained (0)
         space   - direct (1) ↔ indirect (0)
@@ -437,10 +433,6 @@ class LMAExtractor:
         # Rolling windows
         self._jerk_window:    Deque[float] = deque(maxlen=15)
         self._vel_mag_window: Deque[float] = deque(maxlen=20)
-
-        # Rolling windows for rolling normalisation (weight and flow)
-        self._weight_rolling: Deque[float] = deque(maxlen=ROLLING_WINDOW_FRAMES)
-        self._flow_rolling:   Deque[float] = deque(maxlen=ROLLING_WINDOW_FRAMES)
 
         # Trails for Directness Index
         self._trail_window: Dict[int, Deque[Tuple[float, float]]] = {
@@ -624,34 +616,23 @@ class LMAExtractor:
             self._frame_count += 1
             return None  # no output during calibration
 
-        # 16. Normalise each raw feature
-        """
-        Calibration-relative (sigmoid): features whose meaningful
-        range is defined relative to the person's neutral baseline.
-        Rolling percentile: features used for the final Laban
-        outputs where within-session adaptation matters more -
-        specifically weight (QoM-based) and flow (fluency-based),
-        which have large absolute ranges across people and sessions.
-        
-        Weight raw blend (before rolling normalisation)
-        QoM captures active movement force; static_tension captures held force.
-        Blend 60/40 - QoM dominates because active force is the primary
-        correlate of Laban's strong/light (Camurri et al. 2004).
-        """
+        # 16. Normalise - calibration-relative sigmoid for all four dimensions.
+        #
+        # Rolling percentile normalisation has been removed from weight and
+        # flow. It caused systematic sadness bias: after sustained activity
+        # the rolling window recalibrated upward, making rest between bursts
+        # read as low-weight/low-flow. Calibration-relative sigmoid is
+        # stable - always measured against the neutral baseline from
+        # session start.
 
         cs = self._calib_stats  # shorthand
 
         qom_n     = _normalize_calib("qom",            qom,            cs)
         tension_n = _normalize_calib("static_tension", static_tension, cs)
-        weight_raw = 0.6 * qom_n + 0.4 * tension_n
-
-        self._weight_rolling.append(weight_raw)
-        weight = _normalize_rolling(weight_raw, self._weight_rolling)
+        weight = float(np.clip(0.6 * qom_n + 0.4 * tension_n, 0.0, 1.0))
 
         # Time: impulsiveness (dominant) + velocity variance (secondary)
         # Both relate to suddenness vs. sustainedness.
-        # Calibration-relative normalisation is sufficient here since
-        # the signal doesn't drift the way QoM does.
         imp_n    = _normalize_calib("impulsiveness", impulsiveness, cs)
         velvar_n = _normalize_calib("vel_var",       vel_var,       cs)
         time = float(np.clip(0.7 * imp_n + 0.3 * velvar_n, 0.0, 1.0))
@@ -666,12 +647,9 @@ class LMAExtractor:
         # Flow: fluency (free end) blended with inverted bound ratio (bound end).
         # fluency captures smooth continuity; bound_ratio captures active restraint.
         # Together they cover both poles of Laban's free ↔ bound spectrum.
-        fluency_n    = _normalize_calib("fluency",    fluency,    cs)
-        bound_n      = _normalize_calib("bound_ratio", bound_ratio, cs)
-        flow_raw = 0.6 * fluency_n + 0.4 * (1.0 - bound_n)
-
-        self._flow_rolling.append(flow_raw)
-        flow = _normalize_rolling(flow_raw, self._flow_rolling)
+        fluency_n = _normalize_calib("fluency",     fluency,     cs)
+        bound_n   = _normalize_calib("bound_ratio", bound_ratio, cs)
+        flow = float(np.clip(0.6 * fluency_n + 0.4 * (1.0 - bound_n), 0.0, 1.0))
 
         # 17. Assemble output
         output: Dict[str, float] = {
@@ -699,6 +677,12 @@ class LMAExtractor:
                 round(timestamp_ms, 2),
                 *[round(output[key], 4) for key in RAW_SIGNAL_KEYS],
             ])
+
+        if self.debug:
+            print(
+                f"w={output['weight']:.2f} ci={output['ci']:.2f} "
+                f"t={output['time']:.2f} fl={output['flow']:.2f}"
+            )
 
         # 19. Optional debug payload
         if self.debug:

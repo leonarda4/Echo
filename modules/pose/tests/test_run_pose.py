@@ -122,13 +122,16 @@ def test_build_feature_record_includes_emotion_payload():
         "confidence": 0.31,
         "scores": {"happiness": 0.31, "anger": 0.29},
     }
-    visualization = {
+    soundscape = {
         "emotion": "happiness",
-        "preset_name": "fBm / Fractal + Conic 14:42",
-        "noise_type": "fbm",
-        "gradient_type": "conic",
-        "glitch_type": "tear",
         "confidence": 0.31,
+        "soundscape": {
+            "id": "joyful",
+            "name": "Joyful",
+        },
+        "pointControls": {
+            "availableSources": ["preset", "manual", "motion"],
+        },
     }
 
     record = run_pose._build_feature_record(
@@ -137,15 +140,42 @@ def test_build_feature_record_includes_emotion_payload():
         landmarks=[],
         effort=effort,
         emotion=emotion,
-        visualization=visualization,
         extractor=_FakeExtractor(calibrated=True),
+        soundscape=soundscape,
     )
 
     assert record["frame_index"] == 12
     assert record["calibrated"] is True
     assert record["effort"] == effort
     assert record["emotion"] == emotion
-    assert record["visualization"] == visualization
+    assert record["soundscape"] == soundscape
+
+
+def test_write_features_json_includes_soundscape_presets(tmp_path):
+    features_path = tmp_path / "features.json"
+    source = run_pose.InputSource(
+        capture_target="demo.mov",
+        label="demo.mov",
+        file_path=tmp_path / "demo.mov",
+        is_live=False,
+    )
+
+    run_pose._write_features_json(
+        features_path=features_path,
+        source=source,
+        output_path=tmp_path / "demo_pose.mp4",
+        fps=24.0,
+        width=640,
+        height=480,
+        calibration_frames=30,
+        soundscape_presets={"happiness": {"soundscape": {"id": "joyful"}}},
+        frames=[{"frame_index": 0}],
+    )
+
+    payload = features_path.read_text(encoding="utf-8")
+
+    assert '"soundscape_presets"' in payload
+    assert '"joyful"' in payload
 
 
 def test_draw_emotion_overlay_modifies_frame_when_emotion_available():
@@ -166,33 +196,6 @@ def test_draw_emotion_overlay_modifies_frame_when_emotion_available():
 
     assert output.shape == frame.shape
     assert np.any(output != frame)
-
-
-def test_draw_visualization_overlay_modifies_frame_when_emotion_available():
-    frame = np.zeros((360, 480, 3), dtype=np.uint8)
-    emotion = {
-        "emotion": "happiness",
-        "confidence": 0.33,
-        "scores": {
-            "happiness": 0.33,
-            "anger": 0.24,
-            "fear": 0.18,
-            "serenity": 0.15,
-            "sadness": 0.10,
-        },
-    }
-
-    output = run_pose._draw_visualization_overlay(
-        frame.copy(),
-        emotion,
-        timestamp_ms=1200,
-        visualizer=run_pose.EmotionVisualizer(),
-        extractor=_FakeExtractor(calibrated=True),
-    )
-
-    assert output.shape == frame.shape
-    assert np.any(output != frame)
-
 
 def test_draw_ci_bbox_overlay_modifies_frame_when_ci_state_available():
     frame = np.zeros((240, 320, 3), dtype=np.uint8)

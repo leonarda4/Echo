@@ -37,6 +37,13 @@ def _pose_frame(scale=1.0, center_x=0.5, center_y=0.5):
     return _make_landmarks(xs, ys, vis=1.0)
 
 
+def _moving_pose_sequence(count, start_x=0.5, delta_x=0.0, scale=1.0, center_y=0.5):
+    return [
+        _pose_frame(scale=scale, center_x=start_x + delta_x * (i + 1), center_y=center_y)
+        for i in range(count)
+    ]
+
+
 def _finish_calibration(ex, frame=None, start_frame=0):
     frame = frame or _stationary_frame()
     for frame_index in range(start_frame, start_frame + ex.calibration_frames):
@@ -85,6 +92,42 @@ def test_qom_increases_when_body_moves():
 
     assert moving[-1]["qom"] > still[-1]["qom"]
     assert 0.0 <= moving[-1]["weight"] <= 1.0
+
+
+def test_weight_is_stable_after_high_energy_history():
+    baseline = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=5)
+    bursty = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=5)
+
+    calib_frame = _pose_frame(scale=1.0, center_x=0.5, center_y=0.5)
+    next_frame = _finish_calibration(baseline, frame=calib_frame)
+    _finish_calibration(bursty, frame=calib_frame)
+
+    moderate_frames = _moving_pose_sequence(count=40, start_x=0.5, delta_x=0.002)
+    baseline_weights = [
+        baseline.update(frame, next_frame + i)["weight"]
+        for i, frame in enumerate(moderate_frames)
+    ]
+
+    burst_frames = _moving_pose_sequence(count=20, start_x=0.5, delta_x=0.01)
+    for i, frame in enumerate(burst_frames):
+        bursty.update(frame, next_frame + i)
+
+    burst_end_x = 0.5 + (0.01 * 20)
+    moderate_after_burst = _moving_pose_sequence(
+        count=40,
+        start_x=burst_end_x,
+        delta_x=0.002,
+    )
+    bursty_weights = [
+        bursty.update(frame, next_frame + len(burst_frames) + i)["weight"]
+        for i, frame in enumerate(moderate_after_burst)
+    ]
+
+    assert np.isclose(
+        np.mean(baseline_weights[-8:]),
+        np.mean(bursty_weights[-8:]),
+        atol=0.05,
+    )
 
 
 def test_jittery_flow_lower_than_smooth():
