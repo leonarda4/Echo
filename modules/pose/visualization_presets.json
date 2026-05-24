@@ -1,0 +1,568 @@
+{
+  "determination": {
+    "name": "Sadness / Sag Bands + Noise-Mapped 14:03",
+    "noise": {
+      "type": "sadness",
+      "params": {
+        "scale": 1.07,
+        "speed": 1.59,
+        "intensity": 0.97,
+        "contrast": 2.5,
+        "opacity": 0.84,
+        "seed": 38,
+        "timeInfluence": 1.1,
+        "grainSize": 0.55,
+        "flickerAmount": 0.3,
+        "threshold": 0.48,
+        "cellSize": 1.1,
+        "smoothness": 0.72,
+        "blur": 0,
+        "amplitude": 1.5,
+        "directionX": 0.55,
+        "directionY": -0.2,
+        "octaves": 4,
+        "lacunarity": 2.05,
+        "gain": 0.5,
+        "turbulenceStrength": 0.75,
+        "sharpness": 0.55,
+        "ridgeSharpness": 0.64,
+        "compression": 0.46,
+        "flowStrength": 0.7,
+        "particleDistortionStrength": 0.58,
+        "swirlAmount": 0.65,
+        "directionInstability": 0.35,
+        "baseScale": 1,
+        "warpScale": 1.3,
+        "warpStrength": 0.72,
+        "warpSpeed": 0.38,
+        "iterations": 3,
+        "cellDensity": 0.65,
+        "edgeSoftness": 0.35,
+        "jitter": 0.6,
+        "invert": 0,
+        "borderThickness": 0.22,
+        "fragmentation": 0.35,
+        "grainDensity": 0.55,
+        "ditherStrength": 0.4
+      }
+    },
+    "gradient": {
+      "type": "noiseMapped",
+      "movement": "static",
+      "params": {
+        "gradientScale": 0.89,
+        "movementSpeed": 1.88,
+        "displacementStrength": 0,
+        "centerX": 0.5,
+        "centerY": 0.5,
+        "rotation": -2.43,
+        "softness": 0,
+        "bandCount": 5,
+        "meshWarp": 1.17,
+        "fragmentAmount": 0.42
+      }
+    },
+    "color": {
+      "colorwayId": "determination",
+      "customStops": [
+        "#5be4ff",
+        "#ff6fae",
+        "#fff2c6",
+        "#7c65ff"
+      ],
+      "editedStops": [],
+      "blendMode": "multiply",
+      "params": {
+        "blendStrength": 0.57,
+        "saturation": 0.99,
+        "brightness": 1.64
+      }
+    },
+    "glitch": {
+      "type": "stepped",
+      "params": {
+        "enabled": 0,
+        "amount": 0.55,
+        "stripeDensity": 0.4,
+        "sliceJitter": 0.55,
+        "channelSplit": 0.28,
+        "flash": 0.16,
+        "speed": 0.7
+      }
+    }
+  },
+  "happiness": {
+    "name": "fBm / Fractal + Conic 14:42",
+    "noise": {
+      "type": "fbm",
+      "params": {
+        "scale": 3.28,
+        "speed": 0.66,
+        "intensity": 0.4,
+        "contrast": 0.68,
+        "opacity": 0.14,
+        "seed": 7,
+        "timeInfluence": 1.16,
+        "grainSize": 0.55,
+        "flickerAmount": 0.3,
+        "threshold": 0.48,
+        "cellSize": 1.1,
+        "smoothness": 0.72,
+        "blur": 0.2,
+        "amplitude": 0.65,
+        "directionX": 0.55,
+        "directionY": -0.2,
+        "octaves": 4,
+        "lacunarity": 2.05,
+        "gain": 0.5,
+        "turbulenceStrength": 0.75,
+        "sharpness": 0.55,
+        "ridgeSharpness": 0.64,
+        "compression": 0.46,
+        "flowStrength": 0.7,
+        "particleDistortionStrength": 0.58,
+        "swirlAmount": 0.65,
+        "directionInstability": 0.35,
+        "baseScale": 1,
+        "warpScale": 1.3,
+        "warpStrength": 0.72,
+        "warpSpeed": 0.38,
+        "iterations": 3,
+        "cellDensity": 0.65,
+        "edgeSoftness": 0.35,
+        "jitter": 0.6,
+        "invert": 0,
+        "borderThickness": 0.22,
+        "fragmentation": 0.35,
+        "grainDensity": 0.55,
+        "ditherStrength": 0.4
+      }
+    },
+    "gradient": {
+      "type": "conic",
+      "movement": "drift",
+      "params": {
+        "gradientScale": 2.5,
+        "movementSpeed": 1.18,
+        "displacementStrength": 1.5,
+        "centerX": 0.5,
+        "centerY": 0.54,
+        "rotation": 1.63,
+        "softness": 0.49,
+        "bandCount": 5,
+        "meshWarp": 0.56,
+        "fragmentAmount": 0.42
+      }
+    },
+    "color": {
+      "colorwayId": "joy",
+      "customStops": [
+        "#5be4ff",
+        "#ff6fae",
+        "#fff2c6",
+        "#7c65ff"
+      ],
+      "editedStops": [],
+      "blendMode": "multiply",
+      "params": {
+        "blendStrength": 0.41,
+        "saturation": 1.61,
+        "brightness": 1.2
+      }
+    },
+    "glitch": {
+      "type": "tear",
+      "params": {
+        "enabled": 0,
+        "amount": 0.55,
+        "stripeDensity": 0.4,
+        "sliceJitter": 0.55,
+        "channelSplit": 0.28,
+        "flash": 0.16,
+        "speed": 0.7
+      }
+    }
+  },
+  "sadness": {
+    "name": "Sadness / Sag Bands + Band Gradient 12:15",
+    "noise": {
+      "type": "sadness",
+      "params": {
+        "scale": 1.26,
+        "speed": 2.5,
+        "intensity": 1.5,
+        "contrast": 0.47,
+        "opacity": 1,
+        "seed": 93,
+        "timeInfluence": 1.02,
+        "grainSize": 0.55,
+        "flickerAmount": 0.3,
+        "threshold": 0.48,
+        "cellSize": 1.1,
+        "smoothness": 0.02,
+        "blur": 0.74,
+        "amplitude": 0.63,
+        "directionX": 0.55,
+        "directionY": -0.2,
+        "octaves": 4,
+        "lacunarity": 2.05,
+        "gain": 0.5,
+        "turbulenceStrength": 0.75,
+        "sharpness": 0.55,
+        "ridgeSharpness": 0.64,
+        "compression": 0.46,
+        "flowStrength": 0.66,
+        "particleDistortionStrength": 0.58,
+        "swirlAmount": 0.65,
+        "directionInstability": 0.35,
+        "baseScale": 1,
+        "warpScale": 1.3,
+        "warpStrength": 0.72,
+        "warpSpeed": 0.38,
+        "iterations": 3,
+        "cellDensity": 0.65,
+        "edgeSoftness": 0.35,
+        "jitter": 0.6,
+        "invert": 0,
+        "borderThickness": 0.22,
+        "fragmentation": 0.35,
+        "grainDensity": 0.55,
+        "ditherStrength": 0.4
+      }
+    },
+    "gradient": {
+      "type": "band",
+      "movement": "static",
+      "params": {
+        "gradientScale": 1.47,
+        "movementSpeed": 0.68,
+        "displacementStrength": 0.96,
+        "centerX": 0.68,
+        "centerY": 0.33,
+        "rotation": -3.14,
+        "softness": 1,
+        "bandCount": 12,
+        "meshWarp": 0,
+        "fragmentAmount": 0.42
+      }
+    },
+    "color": {
+      "colorwayId": "sadEmotion",
+      "customStops": [
+        "#5be4ff",
+        "#ff6fae",
+        "#fff2c6",
+        "#7c65ff"
+      ],
+      "editedStops": [
+        "#020691",
+        "#020691",
+        "#807C8D",
+        "#173fbe",
+        "#ff7f23",
+        "#FFF544",
+        "#030201"
+      ],
+      "blendMode": "mask",
+      "params": {
+        "blendStrength": 1.1,
+        "saturation": 0.16,
+        "brightness": 1.77
+      }
+    },
+    "glitch": {
+      "type": "stepped",
+      "params": {
+        "enabled": 0,
+        "amount": 0.55,
+        "stripeDensity": 0.4,
+        "sliceJitter": 0.55,
+        "channelSplit": 0.28,
+        "flash": 0.16,
+        "speed": 0.7
+      }
+    }
+  },
+  "fear": {
+    "name": "Worley / Cellular + Mesh 14:28",
+    "noise": {
+      "type": "worley",
+      "params": {
+        "scale": 0.45,
+        "speed": 0.73,
+        "intensity": 1.5,
+        "contrast": 1.09,
+        "opacity": 0.36,
+        "seed": 100,
+        "timeInfluence": 0.88,
+        "grainSize": 0.55,
+        "flickerAmount": 0.3,
+        "threshold": 0.48,
+        "cellSize": 1.1,
+        "smoothness": 0.72,
+        "blur": 0.2,
+        "amplitude": 0.65,
+        "directionX": 0.55,
+        "directionY": -0.2,
+        "octaves": 4,
+        "lacunarity": 2.05,
+        "gain": 0.5,
+        "turbulenceStrength": 0.75,
+        "sharpness": 0.55,
+        "ridgeSharpness": 0.64,
+        "compression": 0.46,
+        "flowStrength": 0.7,
+        "particleDistortionStrength": 0.58,
+        "swirlAmount": 0.65,
+        "directionInstability": 0.35,
+        "baseScale": 1,
+        "warpScale": 1.3,
+        "warpStrength": 0.72,
+        "warpSpeed": 0.38,
+        "iterations": 3,
+        "cellDensity": 0.96,
+        "edgeSoftness": 0.64,
+        "jitter": 0,
+        "invert": 1,
+        "borderThickness": 0.22,
+        "fragmentation": 0.35,
+        "grainDensity": 0.55,
+        "ditherStrength": 0.4
+      }
+    },
+    "gradient": {
+      "type": "mesh",
+      "movement": "drift",
+      "params": {
+        "gradientScale": 2.5,
+        "movementSpeed": 2.5,
+        "displacementStrength": 0,
+        "centerX": 0.87,
+        "centerY": 0.97,
+        "rotation": -1.58,
+        "softness": 1,
+        "bandCount": 5,
+        "meshWarp": 1.5,
+        "fragmentAmount": 0.42
+      }
+    },
+    "color": {
+      "colorwayId": "fearEmotion",
+      "customStops": [
+        "#5be4ff",
+        "#ff6fae",
+        "#fff2c6",
+        "#7c65ff"
+      ],
+      "editedStops": [],
+      "blendMode": "mask",
+      "params": {
+        "blendStrength": 0.29,
+        "saturation": 1.22,
+        "brightness": 1.23
+      }
+    },
+    "glitch": {
+      "type": "stepped",
+      "params": {
+        "enabled": 1,
+        "amount": 0.3,
+        "stripeDensity": 1.42,
+        "sliceJitter": 1.06,
+        "channelSplit": 0.23,
+        "flash": 0.44,
+        "speed": 1.56
+      }
+    }
+  },
+  "anger": {
+    "name": "Blob / Single Mass + Radial 11:23",
+    "noise": {
+      "type": "blob",
+      "params": {
+        "scale": 1.66,
+        "speed": 1.24,
+        "intensity": 0,
+        "contrast": 2.5,
+        "opacity": 0,
+        "seed": 72,
+        "timeInfluence": 0.46,
+        "grainSize": 0.55,
+        "flickerAmount": 0.3,
+        "threshold": 0.48,
+        "cellSize": 1.1,
+        "smoothness": 0.72,
+        "blur": 0.2,
+        "amplitude": 0.65,
+        "directionX": 0.55,
+        "directionY": -0.2,
+        "octaves": 4,
+        "lacunarity": 2.05,
+        "gain": 0.5,
+        "turbulenceStrength": 0.75,
+        "sharpness": 0.55,
+        "ridgeSharpness": 0.64,
+        "compression": 0.46,
+        "flowStrength": 0.7,
+        "particleDistortionStrength": 0.58,
+        "swirlAmount": 0.65,
+        "directionInstability": 0.35,
+        "baseScale": 1,
+        "warpScale": 1.3,
+        "warpStrength": 0.72,
+        "warpSpeed": 0.38,
+        "iterations": 3,
+        "cellDensity": 0.65,
+        "edgeSoftness": 0.35,
+        "jitter": 0.6,
+        "invert": 0,
+        "borderThickness": 0.22,
+        "fragmentation": 0.35,
+        "grainDensity": 0.55,
+        "ditherStrength": 0.4
+      }
+    },
+    "gradient": {
+      "type": "radial",
+      "movement": "pulse",
+      "params": {
+        "gradientScale": 0.28,
+        "movementSpeed": 1.99,
+        "displacementStrength": 1.5,
+        "centerX": 0.5,
+        "centerY": 0.47,
+        "rotation": -1,
+        "softness": 1,
+        "bandCount": 5,
+        "meshWarp": 1.17,
+        "fragmentAmount": 0.42
+      }
+    },
+    "color": {
+      "colorwayId": "anger",
+      "customStops": [
+        "#6b8386",
+        "#41dd46",
+        "#da5257",
+        "#7e3bb5"
+      ],
+      "editedStops": [
+        "#ff4338",
+        "#15090a",
+        "#878787",
+        "#ffffff",
+        "#8f1118"
+      ],
+      "blendMode": "overlay",
+      "params": {
+        "blendStrength": 1.5,
+        "saturation": 1.48,
+        "brightness": 1.59
+      }
+    },
+    "glitch": {
+      "type": "tear",
+      "params": {
+        "enabled": 1,
+        "amount": 0.9,
+        "stripeDensity": 0.15,
+        "sliceJitter": 0.38,
+        "channelSplit": 0.9,
+        "flash": 0.9,
+        "speed": 0.27
+      }
+    }
+  },
+  "serenity": {
+    "name": "Blob / Single Mass + Noise-Mapped 11:25",
+    "noise": {
+      "type": "blob",
+      "params": {
+        "scale": 1.71,
+        "speed": 0.04,
+        "intensity": 0.93,
+        "contrast": 0.31,
+        "opacity": 0.12,
+        "seed": 52,
+        "timeInfluence": 1.5,
+        "grainSize": 0.55,
+        "flickerAmount": 0.3,
+        "threshold": 0.48,
+        "cellSize": 1.1,
+        "smoothness": 0.72,
+        "blur": 1,
+        "amplitude": 0.5,
+        "directionX": 0.55,
+        "directionY": -0.2,
+        "octaves": 4,
+        "lacunarity": 2.05,
+        "gain": 0.5,
+        "turbulenceStrength": 0,
+        "sharpness": 0.98,
+        "ridgeSharpness": 0.64,
+        "compression": 0.46,
+        "flowStrength": 0.7,
+        "particleDistortionStrength": 0.58,
+        "swirlAmount": 0.65,
+        "directionInstability": 0.35,
+        "baseScale": 1,
+        "warpScale": 1.3,
+        "warpStrength": 0.72,
+        "warpSpeed": 0.38,
+        "iterations": 3,
+        "cellDensity": 0.65,
+        "edgeSoftness": 0.35,
+        "jitter": 0.6,
+        "invert": 0,
+        "borderThickness": 0.22,
+        "fragmentation": 0.35,
+        "grainDensity": 0.55,
+        "ditherStrength": 0.4
+      }
+    },
+    "gradient": {
+      "type": "noiseMapped",
+      "movement": "pulse",
+      "params": {
+        "gradientScale": 1.67,
+        "movementSpeed": 0.02,
+        "displacementStrength": 0.05,
+        "centerX": 0.5,
+        "centerY": 0,
+        "rotation": -2.43,
+        "softness": 0.19,
+        "bandCount": 5,
+        "meshWarp": 1.17,
+        "fragmentAmount": 0.42
+      }
+    },
+    "color": {
+      "colorwayId": "sereneCalm",
+      "customStops": [
+        "#5be4ff",
+        "#ff6fae",
+        "#fff2c6",
+        "#7c65ff"
+      ],
+      "editedStops": [],
+      "blendMode": "screen",
+      "params": {
+        "blendStrength": 0.3,
+        "saturation": 1.21,
+        "brightness": 1.04
+      }
+    },
+    "glitch": {
+      "type": "tear",
+      "params": {
+        "enabled": 0,
+        "amount": 0.16,
+        "stripeDensity": 0.4,
+        "sliceJitter": 0.92,
+        "channelSplit": 0.99,
+        "flash": 0.77,
+        "speed": 0.1
+      }
+    }
+  }
+}

@@ -92,6 +92,10 @@ def test_classify_emotion_uses_effort_weight_and_ci():
     assert emotion["confidence"] == emotion["scores"]["happiness"]
 
 
+def test_graph_panel_only_tracks_core_signals():
+    assert run_pose.GRAPH_KEYS == ("weight", "ci", "time", "flow")
+
+
 def test_classify_emotion_uses_windowed_classifier_when_provided():
     classifier = run_pose.EmotionClassifier(window=5, min_frames=1)
 
@@ -118,6 +122,14 @@ def test_build_feature_record_includes_emotion_payload():
         "confidence": 0.31,
         "scores": {"happiness": 0.31, "anger": 0.29},
     }
+    visualization = {
+        "emotion": "happiness",
+        "preset_name": "fBm / Fractal + Conic 14:42",
+        "noise_type": "fbm",
+        "gradient_type": "conic",
+        "glitch_type": "tear",
+        "confidence": 0.31,
+    }
 
     record = run_pose._build_feature_record(
         frame_index=12,
@@ -125,6 +137,7 @@ def test_build_feature_record_includes_emotion_payload():
         landmarks=[],
         effort=effort,
         emotion=emotion,
+        visualization=visualization,
         extractor=_FakeExtractor(calibrated=True),
     )
 
@@ -132,6 +145,7 @@ def test_build_feature_record_includes_emotion_payload():
     assert record["calibrated"] is True
     assert record["effort"] == effort
     assert record["emotion"] == emotion
+    assert record["visualization"] == visualization
 
 
 def test_draw_emotion_overlay_modifies_frame_when_emotion_available():
@@ -149,6 +163,32 @@ def test_draw_emotion_overlay_modifies_frame_when_emotion_available():
     }
 
     output = run_pose._draw_emotion_overlay(frame.copy(), emotion, _FakeExtractor(calibrated=True))
+
+    assert output.shape == frame.shape
+    assert np.any(output != frame)
+
+
+def test_draw_visualization_overlay_modifies_frame_when_emotion_available():
+    frame = np.zeros((360, 480, 3), dtype=np.uint8)
+    emotion = {
+        "emotion": "happiness",
+        "confidence": 0.33,
+        "scores": {
+            "happiness": 0.33,
+            "anger": 0.24,
+            "fear": 0.18,
+            "serenity": 0.15,
+            "sadness": 0.10,
+        },
+    }
+
+    output = run_pose._draw_visualization_overlay(
+        frame.copy(),
+        emotion,
+        timestamp_ms=1200,
+        visualizer=run_pose.EmotionVisualizer(),
+        extractor=_FakeExtractor(calibrated=True),
+    )
 
     assert output.shape == frame.shape
     assert np.any(output != frame)

@@ -30,7 +30,24 @@ Use a live camera and keep the graph updating in real time:
 python3 -m modules.pose.run_pose --camera 0 --graph
 ```
 
-The camera preview includes a CI overlay: a gray reference box from calibration and a color live box for the current pose. Orange means the body is more contracted than the reference area, green means it is within the expected range, and cyan means it has expanded beyond the calibration reference.
+The camera preview includes a CI overlay, an emotion readout, and a live visual panel that switches between bundled emotion presets in real time. Those presets are taken from the first preset in each emotion tab of the supplied `tabs-content.json`, with `joy` normalized to `happiness`.
+
+To drive the exact browser-based preset renderer from `The noise lab` in a separate tab, start that app first:
+
+```bash
+cd "/Users/test/Documents/CODING/The noise lab"
+npm run dev
+```
+
+Then run Echo with:
+
+```bash
+./.venv311/bin/python -m modules.pose.run_pose --camera 0 --graph --visual-tab
+```
+
+That opens `http://127.0.0.1:5174/echo-live` in a new browser tab and streams live classifier output to it. When `--visual-tab` is enabled, the in-window approximation is suppressed so the browser tab is the authoritative visual.
+
+The CI overlay uses a gray reference box from calibration and a color live box for the current pose. Orange means the body is more contracted than the reference area, green means it is within the expected range, and cyan means it has expanded beyond the calibration reference.
 
 At the start of a session, stand still briefly so M2 can detect stillness and collect its baseline before effort values go live.
 
@@ -38,6 +55,11 @@ For video files, processed output is written under `data/processed/`:
 
 - `<video>_pose.mp4`: overlay video
 - `<video>_features.json`: per-frame timestamped effort features
+
+The exported features JSON now also includes:
+
+- `visualization_presets`: the bundled preset catalogue used by the live renderer
+- `frames[*].visualization`: the active preset selected for that frame, when an emotion is available
 
 To override the JSON path:
 

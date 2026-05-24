@@ -11,8 +11,11 @@ from __future__ import annotations
 import argparse
 import json
 import time
+import urllib.request
+import webbrowser
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -20,51 +23,42 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
-from modules.features import EmotionClassifier, LMAExtractor, RAW_SIGNAL_KEYS, classify_emotion_soft
+from modules.features import EmotionClassifier, LMAExtractor, classify_emotion_soft
+from modules.pose.visualization import EmotionVisualizer
 
-GRAPH_KEYS = RAW_SIGNAL_KEYS
+GRAPH_KEYS = ("weight", "ci", "time", "flow")
 GRAPH_LABELS = {
     "weight": "Weight",
-    "time": "Time",
-    "space": "Space",
-    "flow": "Flow",
-    "qom": "QoM",
-    "static_tension": "Tension",
-    "fluency": "Fluency",
-    "bound_ratio": "Bound",
-    "impulsiveness": "Impulsive",
-    "vel_var": "Vel Var",
-    "directness": "Direct",
     "ci": "CI",
+    "time": "Time",
+    "flow": "Flow",
 }
 GRAPH_COLORS = {
     "weight": (90, 100, 255),
-    "time": (0, 210, 255),
-    "space": (255, 200, 80),
-    "flow": (120, 220, 110),
-    "qom": (255, 120, 140),
-    "static_tension": (220, 140, 255),
-    "fluency": (110, 255, 170),
-    "bound_ratio": (255, 180, 90),
-    "impulsiveness": (0, 165, 255),
-    "vel_var": (60, 220, 220),
-    "directness": (255, 170, 70),
     "ci": (190, 120, 255),
+    "time": (0, 210, 255),
+    "flow": (120, 220, 110),
 }
 GRAPH_BG = (18, 18, 22)
 GRAPH_GRID = (55, 55, 60)
 GRAPH_TEXT = (235, 235, 235)
 GRAPH_SUBTEXT = (160, 160, 165)
 GRAPH_WINDOW_MS = 8000
-GRAPH_COLUMNS = 3
+GRAPH_COLUMNS = 2
 DEFAULT_VIDEO_PATH = Path("data/joy3.mov")
 CAMERA_WARMUP_SECONDS = 2.5
 CAMERA_WARMUP_INTERVAL_SECONDS = 0.05
+LIVE_VISUAL_TAB_URL = "http://127.0.0.1:5174/echo-live"
+LIVE_VISUAL_STATE_URL = "http://127.0.0.1:5174/api/echo-live-state"
+LIVE_VISUAL_PUBLISH_INTERVAL_MS = 100
+LIVE_VISUAL_REQUEST_TIMEOUT_SECONDS = 0.15
 EMOTION_BOX_BG = (18, 18, 22)
 EMOTION_BOX_BORDER = (70, 70, 80)
 EMOTION_TEXT = (235, 235, 235)
 EMOTION_SUBTEXT = (185, 185, 190)
 EMOTION_BAR_BG = (55, 55, 60)
+VISUAL_BOX_BG = (14, 14, 18)
+VISUAL_BOX_BORDER = (70, 70, 80)
 CI_REFERENCE_BOX = (130, 130, 140)
 CI_SMALLER_BOX = (0, 165, 255)
 CI_EXPECTED_BOX = (110, 220, 150)
@@ -94,6 +88,102 @@ class InputSource:
     label: str
     file_path: Optional[Path]
     is_live: bool
+
+
+@dataclass
+class _LiveVisualPublisher:
+    state_url: str
+    tab_url: Optional[str] = None
+    open_tab: bool = False
+    publish_interval_ms: int = LIVE_VISUAL_PUBLISH_INTERVAL_MS
+    _browser_opened: bool = False
+    _warned: bool = False
+    _last_publish_ms: int = -1
+    _last_emotion: Optional[str] = None
+    _last_status: Optional[str] = None
+    _last_calibrated: Optional[bool] = None
+
+    def maybe_open_tab(self) -> None:
+        if self._browser_opened or not self.open_tab or not self.tab_url:
+            return
+        self._browser_opened = True
+        try:
+            webbrowser.open_new_tab(self.tab_url)
+        except Exception as exc:
+            if not self._warned:
+                self._warned = True
+                print(f"Warning: failed to open visual tab {self.tab_url}: {exc}")
+
+    def _post_payload(self, payload: dict[str, object]) -> None:
+        request = urllib.request.Request(
+            self.state_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(
+            request,
+            timeout=LIVE_VISUAL_REQUEST_TIMEOUT_SECONDS,
+        ) as response:
+            response.read(1)
+
+    def publish(
+        self,
+        timestamp_ms: int,
+        emotion: Optional[Mapping[str, object]],
+        effort: Optional[Mapping[str, float]],
+        extractor: LMAExtractor,
+    ) -> None:
+        emotion_label = None
+        if emotion is not None and emotion.get("emotion") is not None:
+            emotion_label = str(emotion["emotion"])
+        status = extractor.get_status()
+        calibrated = extractor.is_calibrated()
+
+        if (
+            self._last_publish_ms >= 0
+            and timestamp_ms - self._last_publish_ms < self.publish_interval_ms
+            and emotion_label == self._last_emotion
+            and status == self._last_status
+            and calibrated == self._last_calibrated
+        ):
+            return
+
+        payload: dict[str, object] = {
+            "updatedAt": datetime.now().astimezone().isoformat(),
+            "status": status,
+            "calibrated": calibrated,
+            "classification": dict(emotion) if emotion is not None else None,
+        }
+        if effort is not None:
+            payload["effort"] = dict(effort)
+
+        try:
+            self._post_payload(payload)
+            self._last_publish_ms = timestamp_ms
+            self._last_emotion = emotion_label
+            self._last_status = status
+            self._last_calibrated = calibrated
+        except Exception as exc:
+            if not self._warned:
+                self._warned = True
+                print(
+                    "Warning: failed to publish live visual state to "
+                    f"{self.state_url}: {exc}"
+                )
+
+    def close(self) -> None:
+        try:
+            self._post_payload(
+                {
+                    "updatedAt": datetime.now().astimezone().isoformat(),
+                    "status": "stopped",
+                    "calibrated": False,
+                    "classification": None,
+                }
+            )
+        except Exception:
+            pass
 
 
 def _has_legacy_solutions() -> bool:
@@ -635,6 +725,7 @@ def _build_feature_record(
     landmarks: list[Landmark],
     effort: Optional[dict[str, float]],
     emotion: Optional[dict[str, object]],
+    visualization: Optional[dict[str, object]],
     extractor: LMAExtractor,
 ) -> dict[str, object]:
     return {
@@ -644,6 +735,7 @@ def _build_feature_record(
         "calibrated": extractor.is_calibrated(),
         "effort": effort,
         "emotion": emotion,
+        "visualization": visualization,
     }
 
 
@@ -655,6 +747,7 @@ def _write_features_json(
     width: int,
     height: int,
     calibration_frames: int,
+    visualization_presets: Mapping[str, object],
     frames: list[dict[str, object]],
 ) -> None:
     features_path.parent.mkdir(parents=True, exist_ok=True)
@@ -669,6 +762,7 @@ def _write_features_json(
             "height": height,
         },
         "calibration_frames": calibration_frames,
+        "visualization_presets": dict(visualization_presets),
         "frames": frames,
     }
     with features_path.open("w", encoding="utf-8") as handle:
@@ -702,7 +796,7 @@ def _draw_graph_panel(
     panel = np.full((height, width, 3), GRAPH_BG, dtype=np.uint8)
     window_start = max(0, timestamp_ms - GRAPH_WINDOW_MS)
 
-    cv2.putText(panel, "Raw Movement Signals", (20, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.9, GRAPH_TEXT, 2, cv2.LINE_AA)
+    cv2.putText(panel, "Effort + CI", (20, 34), cv2.FONT_HERSHEY_SIMPLEX, 0.9, GRAPH_TEXT, 2, cv2.LINE_AA)
     status = extractor.get_status()
     cv2.putText(
         panel,
@@ -845,6 +939,79 @@ def _draw_graph_panel(
     return panel
 
 
+def _draw_visualization_overlay(
+    frame_bgr: np.ndarray,
+    emotion_result: Optional[Mapping[str, object]],
+    timestamp_ms: int,
+    visualizer: EmotionVisualizer,
+    extractor: LMAExtractor,
+) -> np.ndarray:
+    panel_width = min(300, max(224, frame_bgr.shape[1] // 3))
+    art_size = panel_width - 24
+    panel_height = art_size + 78
+    panel_left = max(16, frame_bgr.shape[1] - panel_width - 16)
+    panel_top = max(16, frame_bgr.shape[0] - panel_height - 16)
+    panel_right = panel_left + panel_width
+    panel_bottom = min(frame_bgr.shape[0] - 16, panel_top + panel_height)
+    art_right = panel_right - 12
+    art_left = panel_left + 12
+    art_top = panel_top + 34
+    art_bottom = min(panel_bottom - 44, art_top + art_size)
+    art_width = max(32, art_right - art_left)
+    art_height = max(32, art_bottom - art_top)
+
+    overlay = frame_bgr.copy()
+    cv2.rectangle(overlay, (panel_left, panel_top), (panel_right, panel_bottom), VISUAL_BOX_BG, -1)
+    cv2.addWeighted(overlay, 0.84, frame_bgr, 0.16, 0.0, frame_bgr)
+    cv2.rectangle(frame_bgr, (panel_left, panel_top), (panel_right, panel_bottom), VISUAL_BOX_BORDER, 1)
+
+    cv2.putText(
+        frame_bgr,
+        "Live Visual",
+        (panel_left + 12, panel_top + 22),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.56,
+        EMOTION_TEXT,
+        2,
+        cv2.LINE_AA,
+    )
+
+    preview = visualizer.render(emotion_result, timestamp_ms, art_width, art_height)
+    frame_bgr[art_top:art_bottom, art_left:art_right] = preview
+    cv2.rectangle(frame_bgr, (art_left, art_top), (art_right, art_bottom), VISUAL_BOX_BORDER, 1)
+
+    preset_state = visualizer.describe_active_preset(emotion_result)
+    if preset_state is None:
+        status_text = "Calibrating preset selection..." if not extractor.is_calibrated() else "Waiting for emotion window..."
+        detail_text = extractor.get_status()
+    else:
+        status_text = f"{str(preset_state['emotion']).title()}  conf {float(preset_state['confidence']):.3f}"
+        preset_name = str(preset_state["preset_name"])
+        detail_text = preset_name if len(preset_name) <= 34 else f"{preset_name[:31]}..."
+
+    cv2.putText(
+        frame_bgr,
+        status_text,
+        (panel_left + 12, panel_bottom - 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.44,
+        EMOTION_TEXT if preset_state is not None else EMOTION_SUBTEXT,
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        frame_bgr,
+        detail_text,
+        (panel_left + 12, panel_bottom - 8),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        EMOTION_SUBTEXT,
+        1,
+        cv2.LINE_AA,
+    )
+    return frame_bgr
+
+
 def _compose_output_frame(
     annotated_frame: np.ndarray,
     show_graph: bool,
@@ -855,9 +1022,19 @@ def _compose_output_frame(
     emotion: Optional[dict[str, object]],
     graph_history: dict[str, deque[tuple[int, Optional[float]]]],
     extractor: LMAExtractor,
+    visualizer: EmotionVisualizer,
+    show_visual_overlay: bool,
 ) -> np.ndarray:
     annotated_frame = _draw_ci_bbox_overlay(annotated_frame, effort, extractor)
     annotated_frame = _draw_emotion_overlay(annotated_frame, emotion, extractor)
+    if show_visual_overlay:
+        annotated_frame = _draw_visualization_overlay(
+            annotated_frame,
+            emotion,
+            timestamp_ms,
+            visualizer,
+            extractor,
+        )
     if not show_graph:
         return annotated_frame
 
@@ -881,6 +1058,9 @@ def run(
     features_output_path: Optional[Path] = None,
     show_graph: bool = False,
     display: bool = True,
+    live_visual_tab_url: Optional[str] = None,
+    live_visual_state_url: Optional[str] = None,
+    open_live_visual_tab: bool = False,
 ) -> None:
     source = _resolve_input_source(video_path, camera_index)
     if source.file_path is not None and not source.file_path.exists():
@@ -911,6 +1091,17 @@ def run(
 
     extractor = LMAExtractor(frame_width=width, frame_height=height)
     emotion_classifier = EmotionClassifier()
+    visualizer = EmotionVisualizer()
+    live_visual_publisher = (
+        _LiveVisualPublisher(
+            state_url=live_visual_state_url,
+            tab_url=live_visual_tab_url,
+            open_tab=open_live_visual_tab,
+        )
+        if live_visual_state_url is not None
+        else None
+    )
+    show_visual_overlay = live_visual_publisher is None
     feature_frames: Optional[list[dict[str, object]]] = [] if features_path is not None else None
     graph_history = {key: deque() for key in GRAPH_KEYS}
     interrupted = False
@@ -918,6 +1109,8 @@ def run(
     last_timestamp_ms = -1
 
     try:
+        if live_visual_publisher is not None:
+            live_visual_publisher.maybe_open_tab()
         if _has_legacy_solutions():
             mp_pose = mp.solutions.pose
             frame_idx = 0
@@ -945,9 +1138,20 @@ def run(
                     landmarks = extract_landmarks_legacy(results)
                     effort = extractor.update(landmarks, frame_idx)
                     emotion = _classify_emotion(effort, classifier=emotion_classifier)
+                    visualization = visualizer.describe_active_preset(emotion)
+                    if live_visual_publisher is not None:
+                        live_visual_publisher.publish(timestamp_ms, emotion, effort, extractor)
                     if feature_frames is not None:
                         feature_frames.append(
-                            _build_feature_record(frame_idx, timestamp_ms, landmarks, effort, emotion, extractor)
+                            _build_feature_record(
+                                frame_idx,
+                                timestamp_ms,
+                                landmarks,
+                                effort,
+                                emotion,
+                                visualization,
+                                extractor,
+                            )
                         )
                     _append_graph_history(graph_history, timestamp_ms, effort)
 
@@ -962,6 +1166,8 @@ def run(
                         emotion,
                         graph_history,
                         extractor,
+                        visualizer,
+                        show_visual_overlay,
                     )
                     if writer is not None:
                         writer.write(output_frame)
@@ -1006,9 +1212,20 @@ def run(
                     landmarks = extract_landmarks_tasks(results)
                     effort = extractor.update(landmarks, frame_idx)
                     emotion = _classify_emotion(effort, classifier=emotion_classifier)
+                    visualization = visualizer.describe_active_preset(emotion)
+                    if live_visual_publisher is not None:
+                        live_visual_publisher.publish(timestamp_ms, emotion, effort, extractor)
                     if feature_frames is not None:
                         feature_frames.append(
-                            _build_feature_record(frame_idx, timestamp_ms, landmarks, effort, emotion, extractor)
+                            _build_feature_record(
+                                frame_idx,
+                                timestamp_ms,
+                                landmarks,
+                                effort,
+                                emotion,
+                                visualization,
+                                extractor,
+                            )
                         )
                     _append_graph_history(graph_history, timestamp_ms, effort)
 
@@ -1023,6 +1240,8 @@ def run(
                         emotion,
                         graph_history,
                         extractor,
+                        visualizer,
+                        show_visual_overlay,
                     )
                     if writer is not None:
                         writer.write(output_frame)
@@ -1042,6 +1261,8 @@ def run(
         cap.release()
         if writer is not None:
             writer.release()
+        if live_visual_publisher is not None:
+            live_visual_publisher.close()
         if features_path is not None and feature_frames is not None:
             _write_features_json(
                 features_path,
@@ -1051,6 +1272,7 @@ def run(
                 width,
                 height,
                 extractor.calibration_frames,
+                visualizer.available_presets(),
                 feature_frames,
             )
         if display:
@@ -1103,11 +1325,46 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Show a live graph panel for effort values and include it in the output video",
     )
+    parser.add_argument(
+        "--visual-tab",
+        action="store_true",
+        help=(
+            "Open the exact noise-lab fullscreen visualizer in a new browser tab "
+            f"and stream classifier output to it via {LIVE_VISUAL_STATE_URL}."
+        ),
+    )
+    parser.add_argument(
+        "--visual-tab-url",
+        type=str,
+        default=None,
+        help=(
+            "Override the browser URL used by --visual-tab. "
+            f"Default: {LIVE_VISUAL_TAB_URL}"
+        ),
+    )
+    parser.add_argument(
+        "--visual-state-url",
+        type=str,
+        default=None,
+        help=(
+            "Override the POST endpoint that receives live classifier state. "
+            f"Default when visual tab streaming is enabled: {LIVE_VISUAL_STATE_URL}"
+        ),
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    open_live_visual_tab = args.visual_tab or args.visual_tab_url is not None
+    live_visual_tab_url = (
+        args.visual_tab_url
+        or (LIVE_VISUAL_TAB_URL if open_live_visual_tab else None)
+    )
+    live_visual_state_url = (
+        args.visual_state_url
+        or (LIVE_VISUAL_STATE_URL if open_live_visual_tab else None)
+    )
     run(
         video_path=args.video or (None if args.camera is not None else DEFAULT_VIDEO_PATH),
         camera_index=args.camera,
@@ -1115,6 +1372,9 @@ def main() -> None:
         output_path=args.output_video,
         features_output_path=args.features_json,
         show_graph=args.graph,
+        live_visual_tab_url=live_visual_tab_url,
+        live_visual_state_url=live_visual_state_url,
+        open_live_visual_tab=open_live_visual_tab,
     )
 
 
