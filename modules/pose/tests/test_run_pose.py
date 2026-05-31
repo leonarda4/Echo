@@ -151,6 +151,94 @@ def test_build_feature_record_includes_emotion_payload():
     assert record["soundscape"] == soundscape
 
 
+def test_build_session_csv_row_includes_effort_and_classification_fields():
+    effort = {
+        "weight": 0.7,
+        "time": 0.4,
+        "space": 0.6,
+        "flow": 0.3,
+        "qom": 1.2,
+        "static_tension": 0.2,
+        "fluency": 0.8,
+        "bound_ratio": 0.1,
+        "impulsiveness": 0.9,
+        "vel_var": 0.15,
+        "directness": 0.55,
+        "ci": 0.25,
+    }
+    emotion = {
+        "emotion": "happiness",
+        "confidence": 0.61,
+        "candidate_emotion": "determination",
+        "candidate_confidence": 0.25,
+        "scores": {
+            "sadness": 0.03,
+            "serenity": 0.05,
+            "happiness": 0.61,
+            "anger": 0.11,
+            "fear": 0.07,
+            "determination": 0.13,
+        },
+        "point": {
+            "weight": 0.66,
+            "ci": 0.22,
+            "time": 0.51,
+            "flow": 0.74,
+        },
+    }
+    soundscape = {
+        "emotion": "happiness",
+        "soundscape": {
+            "id": "joyful",
+            "name": "Joyful",
+        },
+    }
+
+    row = run_pose._build_session_csv_row(
+        frame_index=12,
+        timestamp_ms=400,
+        landmarks=[run_pose.Landmark(0.1, 0.2, 0.0, 1.0)] * 33,
+        effort=effort,
+        emotion=emotion,
+        extractor=_FakeExtractor(calibrated=True),
+        soundscape=soundscape,
+    )
+
+    assert row["frame_index"] == 12
+    assert row["status"] == "live"
+    assert row["calibrated"] is True
+    assert row["landmarks_detected"] == 33
+    assert row["effort_weight"] == effort["weight"]
+    assert row["effort_ci"] == effort["ci"]
+    assert row["classification_emotion"] == "happiness"
+    assert row["classification_confidence"] == emotion["confidence"]
+    assert row["classification_candidate_emotion"] == "determination"
+    assert row["classification_score_happiness"] == emotion["scores"]["happiness"]
+    assert row["classification_point_flow"] == emotion["point"]["flow"]
+    assert row["soundscape_id"] == "joyful"
+    assert row["soundscape_name"] == "Joyful"
+
+
+def test_resolve_output_paths_adds_default_session_csv_for_video():
+    source = run_pose.InputSource(
+        capture_target="demo.mov",
+        label="demo.mov",
+        file_path=run_pose.Path("clips/demo.mov"),
+        is_live=False,
+    )
+
+    output_path, features_path, session_csv_path = run_pose._resolve_output_paths(
+        source,
+        output_path=None,
+        features_output_path=None,
+        session_csv_output_path=None,
+    )
+
+    assert output_path == run_pose.Path("data/processed/demo_pose.mp4")
+    assert features_path == run_pose.Path("data/processed/demo_features.json")
+    assert session_csv_path == run_pose.Path("data/processed/demo_session.csv")
+
+
 def test_write_features_json_includes_soundscape_presets(tmp_path):
     features_path = tmp_path / "features.json"
     source = run_pose.InputSource(

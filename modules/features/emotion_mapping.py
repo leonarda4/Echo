@@ -3,50 +3,6 @@ Emotion Classifier (Module 3)
 
 LMA Effort features in -> emotion scores out.
 
-Design decisions
-----------------
-1.  Window-based classification, not frame-level.
-    Emotions are sustained states. Classifying every frame independently
-    produces rapid switching that feels like a bug. Instead, we accumulate
-    a short history of (weight, ci, time, flow) and summarise it before
-    classifying. This follows Guo et al. 2022's finding that cross-frame
-    features significantly improve classification accuracy.
-
-2.  Softmax with temperature instead of linear normalisation.
-    Linear normalisation (score / sum) compresses all emotions toward equal
-    shares whenever the input point is in the middle of the feature space,
-    which is most of the time. Softmax amplifies the winner and suppresses
-    the rest, giving decisive results without fabricating confidence.
-    Temperature controls how decisive: lower = sharper, higher = softer.
-
-3.  4-dimensional prototypes instead of 2D.
-    The original 2D (weight, ci) plane has happiness and anger sharing the
-    same ci coordinate, making them nearly indistinguishable for most of the
-    high-weight region. Adding time (sudden/sustained) and flow (free/bound)
-    separates them cleanly: anger is sudden and bound, happiness is sustained
-    and free.
-
-4.  Per-dimension weights in the distance metric.
-    Not all dimensions are equally reliable or equally discriminative. Weight
-    and CI are the most validated (Castellano et al. 2007), so they get the
-    most influence. Time and flow contribute but with lower weight.
-
-5.  Emotion-aware temporal summarisation.
-    High-energy emotions are defined by short bursts more than sustained
-    averages, while low-energy emotions need a steadier signal. The classifier
-    therefore uses per-emotion windows and per-emotion mean/peak blends.
-    Peak extraction uses a consistent 90th-percentile statistic so every
-    emotion is scored against the same notion of "expressive peak."
-
-6.  Hysteresis on output labels.
-    Once an emotion wins, brief ambiguous windows should not flip the label
-    immediately. A challenger either needs materially higher confidence or
-    several consecutive winning frames before the classifier switches.
-
-References
-----------
-Castellano et al. 2007  - original (weight, ci) → emotion mapping
-Guo et al. 2022         - cross-frame features, temporal windows
 """
 
 from __future__ import annotations
@@ -78,11 +34,11 @@ import numpy as np
 # ---------------------------------------------------------------------------
 EMOTION_PROTOTYPES: Dict[str, np.ndarray] = {
     "sadness":   np.array([0.20, 0.75, 0.15, 0.25], dtype=np.float32),
-    "serenity":  np.array([0.25, 0.25, 0.20, 0.80], dtype=np.float32),
-    "happiness": np.array([0.70, 0.20, 0.55, 0.75], dtype=np.float32),
-    "anger":     np.array([0.78, 0.25, 0.85, 0.25], dtype=np.float32),
-    "fear":      np.array([0.55, 0.75, 0.78, 0.20], dtype=np.float32),
-    "determination": np.array([0.80, 0.35, 0.50, 0.35], dtype=np.float32),
+    "serenity":  np.array([0.20, 0.20, 0.20, 0.75], dtype=np.float32),
+    "happiness": np.array([0.60, 0.20, 0.60, 0.70], dtype=np.float32),
+    "anger":     np.array([0.75, 0.25, 0.70, 0.20], dtype=np.float32),
+    "determination": np.array([0.75, 0.45, 0.25, 0.30], dtype=np.float32),
+    "fear":      np.array([0.55, 0.70, 0.70, 0.20], dtype=np.float32)
 }
 EMOTION_NAMES = tuple(EMOTION_PROTOTYPES.keys())
 

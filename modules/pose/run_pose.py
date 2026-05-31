@@ -9,6 +9,7 @@ read frame -> extract landmarks -> effort extraction -> draw overlay -> display
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import time
 import urllib.request
@@ -23,7 +24,13 @@ import cv2
 import mediapipe as mp
 import numpy as np
 
-from modules.features import EmotionClassifier, LMAExtractor, classify_emotion_soft
+from modules.features import (
+    EMOTION_PROTOTYPES,
+    RAW_SIGNAL_KEYS,
+    EmotionClassifier,
+    LMAExtractor,
+    classify_emotion_soft,
+)
 from modules.pose.live_screen import (
     LIVE_SCREEN_DEFAULT_HOST,
     LIVE_SCREEN_DEFAULT_PORT,
@@ -75,6 +82,25 @@ EMOTION_COLORS = {
     "sadness": (220, 140, 90),
     "serenity": (110, 220, 150),
 }
+CLASSIFICATION_POINT_KEYS = ("weight", "ci", "time", "flow")
+SESSION_EMOTION_NAMES = tuple(EMOTION_PROTOTYPES.keys())
+SESSION_CSV_COLUMNS = (
+    "frame_index",
+    "timestamp_ms",
+    "status",
+    "calibrated",
+    "landmarks_detected",
+    *[f"effort_{key}" for key in RAW_SIGNAL_KEYS],
+    "classification_emotion",
+    "classification_confidence",
+    "classification_candidate_emotion",
+    "classification_candidate_confidence",
+    *[f"classification_score_{emotion}" for emotion in SESSION_EMOTION_NAMES],
+    *[f"classification_point_{key}" for key in CLASSIFICATION_POINT_KEYS],
+    "soundscape_emotion",
+    "soundscape_id",
+    "soundscape_name",
+)
 
 
 @dataclass(frozen=True)
@@ -286,6 +312,12 @@ def _default_features_path(video_path: Path) -> Path:
     return out_dir / f"{video_path.stem}_features.json"
 
 
+def _default_session_csv_path(video_path: Path) -> Path:
+    out_dir = Path("data/processed")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return out_dir / f"{video_path.stem}_session.csv"
+
+
 def _resolve_input_source(video_path: Optional[Path], camera_index: Optional[int]) -> InputSource:
     if camera_index is not None:
         return InputSource(
@@ -308,11 +340,14 @@ def _resolve_output_paths(
     source: InputSource,
     output_path: Optional[Path],
     features_output_path: Optional[Path],
-) -> tuple[Optional[Path], Optional[Path]]:
+    session_csv_output_path: Optional[Path],
+) -> tuple[Optional[Path], Optional[Path], Optional[Path]]:
     if source.is_live:
         if output_path is not None and features_output_path is None:
             features_output_path = output_path.with_name(f"{output_path.stem}_features.json")
-        return output_path, features_output_path
+        if output_path is not None and session_csv_output_path is None:
+            session_csv_output_path = output_path.with_name(f"{output_path.stem}_session.csv")
+        return output_path, features_output_path, session_csv_output_path
 
     video_path = source.file_path
     if video_path is None:
@@ -321,6 +356,7 @@ def _resolve_output_paths(
     return (
         output_path or _default_output_path(video_path),
         features_output_path or _default_features_path(video_path),
+        session_csv_output_path or _default_session_csv_path(video_path),
     )
 
 
@@ -745,6 +781,77 @@ def _build_feature_record(
     }
 
 
+def _build_session_csv_row(
+    frame_index: int,
+    timestamp_ms: int,
+    landmarks: list[Landmark],
+    effort: Optional[Mapping[str, float]],
+    emotion: Optional[Mapping[str, object]],
+    extractor: LMAExtractor,
+    soundscape: Optional[Mapping[str, object]] = None,
+) -> dict[str, object]:
+    row: dict[str, object] = {
+        "frame_index": frame_index,
+        "timestamp_ms": timestamp_ms,
+        "status": extractor.get_status(),
+        "calibrated": extractor.is_calibrated(),
+        "landmarks_detected": len(landmarks),
+    }
+
+    for key in RAW_SIGNAL_KEYS:
+        value = None if effort is None else effort.get(key)
+        row[f"effort_{key}"] = None if value is None else float(value)
+
+    if emotion is not None:
+        label = emotion.get("emotion")
+        if label is not None:
+            row["classification_emotion"] = str(label)
+
+        confidence = emotion.get("confidence")
+        if confidence is not None:
+            row["classification_confidence"] = float(confidence)
+
+        candidate_label = emotion.get("candidate_emotion")
+        if candidate_label is not None:
+            row["classification_candidate_emotion"] = str(candidate_label)
+
+        candidate_confidence = emotion.get("candidate_confidence")
+        if candidate_confidence is not None:
+            row["classification_candidate_confidence"] = float(candidate_confidence)
+
+        scores = emotion.get("scores")
+        if isinstance(scores, Mapping):
+            for emotion_name in SESSION_EMOTION_NAMES:
+                score = scores.get(emotion_name)
+                row[f"classification_score_{emotion_name}"] = (
+                    None if score is None else float(score)
+                )
+
+        point = emotion.get("point")
+        if isinstance(point, Mapping):
+            for key in CLASSIFICATION_POINT_KEYS:
+                value = point.get(key)
+                row[f"classification_point_{key}"] = (
+                    None if value is None else float(value)
+                )
+
+    if isinstance(soundscape, Mapping):
+        soundscape_emotion = soundscape.get("emotion")
+        if soundscape_emotion is not None:
+            row["soundscape_emotion"] = str(soundscape_emotion)
+
+        soundscape_info = soundscape.get("soundscape")
+        if isinstance(soundscape_info, Mapping):
+            soundscape_id = soundscape_info.get("id")
+            soundscape_name = soundscape_info.get("name")
+            if soundscape_id is not None:
+                row["soundscape_id"] = str(soundscape_id)
+            if soundscape_name is not None:
+                row["soundscape_name"] = str(soundscape_name)
+
+    return row
+
+
 def _write_features_json(
     features_path: Path,
     source: InputSource,
@@ -1000,6 +1107,7 @@ def run(
     draw_landmarks: bool = True,
     output_path: Optional[Path] = None,
     features_output_path: Optional[Path] = None,
+    session_csv_output_path: Optional[Path] = None,
     show_graph: bool = False,
     display: bool = True,
     live_visual_tab_url: Optional[str] = None,
@@ -1021,7 +1129,12 @@ def run(
     height, width = first_frame_bgr.shape[:2]
     graph_width = _graph_panel_width(width) if show_graph else 0
 
-    out_path, features_path = _resolve_output_paths(source, output_path, features_output_path)
+    out_path, features_path, session_csv_path = _resolve_output_paths(
+        source,
+        output_path,
+        features_output_path,
+        session_csv_output_path,
+    )
     writer = None
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1035,6 +1148,17 @@ def run(
         if not writer.isOpened():
             cap.release()
             raise RuntimeError(f"Failed to open video writer: {out_path}")
+
+    session_csv_file = None
+    session_csv_writer = None
+    if session_csv_path is not None:
+        session_csv_path.parent.mkdir(parents=True, exist_ok=True)
+        session_csv_file = session_csv_path.open("w", newline="", encoding="utf-8")
+        session_csv_writer = csv.DictWriter(
+            session_csv_file,
+            fieldnames=SESSION_CSV_COLUMNS,
+        )
+        session_csv_writer.writeheader()
 
     extractor = LMAExtractor(frame_width=width, frame_height=height)
     emotion_classifier = EmotionClassifier()
@@ -1097,6 +1221,18 @@ def run(
                     effort = extractor.update(landmarks, frame_idx)
                     emotion = _classify_emotion(effort, classifier=emotion_classifier)
                     soundscape = soundscapes.resolve_active_preset(emotion)
+                    if session_csv_writer is not None:
+                        session_csv_writer.writerow(
+                            _build_session_csv_row(
+                                frame_idx,
+                                timestamp_ms,
+                                landmarks,
+                                effort,
+                                emotion,
+                                extractor,
+                                soundscape=soundscape,
+                            )
+                        )
                     if live_visual_publisher is not None:
                         live_visual_publisher.publish(
                             timestamp_ms,
@@ -1183,6 +1319,18 @@ def run(
                     effort = extractor.update(landmarks, frame_idx)
                     emotion = _classify_emotion(effort, classifier=emotion_classifier)
                     soundscape = soundscapes.resolve_active_preset(emotion)
+                    if session_csv_writer is not None:
+                        session_csv_writer.writerow(
+                            _build_session_csv_row(
+                                frame_idx,
+                                timestamp_ms,
+                                landmarks,
+                                effort,
+                                emotion,
+                                extractor,
+                                soundscape=soundscape,
+                            )
+                        )
                     if live_visual_publisher is not None:
                         live_visual_publisher.publish(
                             timestamp_ms,
@@ -1243,6 +1391,8 @@ def run(
         cap.release()
         if writer is not None:
             writer.release()
+        if session_csv_file is not None:
+            session_csv_file.close()
         if live_visual_publisher is not None:
             live_visual_publisher.close()
         if live_screen_server is not None:
@@ -1263,7 +1413,11 @@ def run(
             cv2.destroyAllWindows()
 
     if interrupted:
-        saved_outputs = [str(path) for path in (out_path, features_path) if path is not None]
+        saved_outputs = [
+            str(path)
+            for path in (out_path, features_path, session_csv_path)
+            if path is not None
+        ]
         if saved_outputs:
             print(f"Interrupted. Partial outputs saved to {', '.join(saved_outputs)}.")
         else:
@@ -1303,6 +1457,15 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help="Optional path for timestamped feature export JSON",
+    )
+    parser.add_argument(
+        "--session-csv",
+        type=Path,
+        default=None,
+        help=(
+            "Optional path for per-frame session trail CSV export. "
+            "Includes effort metrics, classification scores, and pose status."
+        ),
     )
     parser.add_argument(
         "--graph",
@@ -1388,6 +1551,7 @@ def main() -> None:
         draw_landmarks=not args.no_draw,
         output_path=args.output_video,
         features_output_path=args.features_json,
+        session_csv_output_path=args.session_csv,
         show_graph=args.graph,
         live_visual_tab_url=live_visual_tab_url,
         live_visual_state_url=live_visual_state_url,

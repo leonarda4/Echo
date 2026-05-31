@@ -1,54 +1,6 @@
 """
 LMA Feature Extraction (Module 2)
 
-Landmark list in -> effort dict out.
-
-Alignment with literature:
-Camurri et al. 2000  - EyesWeb: system architecture, person-relative
-                        Laban effort dimensions, kinesphere / personal space.
-Camurri et al. 2004  - EyesWeb Expressive Gesture Processing Library:
-                        QoM (Silhouette Motion Image proxy), Contraction Index
-                        (bounding-box method), Directness Index formula.
-Castellano et al. 2007 - QoM + CI as the two primary expressive motion features;
-                          emotion-movement mapping validated with users.
-Guo et al. 2022      - AI-driven Laban annotation; hip-to-knee normalisation;
-                        cross-frame (temporal) features improve Space dimension.
-
-Laban Effort dimensions produced:
-weight  : strong (1) ↔ light (0)
-          Proxy: QoM (active force) blended with static tension (held force).
-          Static tension captures heavy stillness that QoM misses.
-          Normalised via running person-relative sigmoid — stable against
-          the person's own history, not their recent activity peak.
-
-time    : sudden (1) ↔ sustained (0)
-          Proxy: impulsiveness (variance of distal-joint speed over 20 frames)
-          blended with velocity variance (within-frame spread).
-
-space   : direct (1) ↔ indirect (0)
-          Proxy: Directness Index of distal joints over 10-frame trails.
-          CI removed from this dimension (it belongs to Shape, not Effort Space).
-
-flow    : free (1) ↔ bound (0)
-          Proxy: fluency (inverse jerk, captures free/continuous quality)
-          blended with an inverted bound-flow ratio (fraction of frames where
-          acceleration opposes velocity = active braking = bound flow).
-          Normalised via running person-relative sigmoid — same rationale as weight.
-
-Normalisation note
-------------------
-All four Laban dimensions use person-relative sigmoid normalisation backed by
-running session statistics. Rolling percentile normalisation was previously
-used for weight and flow but caused a systematic bias: after sustained
-high-energy activity, the rolling window recalibrated upward so that even
-moderately calm movement read as sadness-like (low weight, low flow). The
-running baseline used here avoids locking onto an arbitrary startup window
-while still keeping the scores relative to the current mover rather than to a
-global threshold.
-
-Additional:
-qom, fluency, impulsiveness, vel_var, directness, ci,
-static_tension, bound_ratio
 """
 
 from __future__ import annotations
