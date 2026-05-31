@@ -30,7 +30,7 @@ class _FakeExtractor:
         return self._calibrated
 
     def get_status(self):
-        return "live" if self._calibrated else "calibrating"
+        return "live" if self._calibrated else "waiting for pose"
 
     def get_ci_overlay_state(self):
         return self._ci_state

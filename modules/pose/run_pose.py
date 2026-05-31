@@ -474,7 +474,7 @@ def _ci_status_text_and_color(
     ci_state: Mapping[str, object],
 ) -> tuple[str, tuple[int, int, int]]:
     if not bool(ci_state.get("calibrated", False)):
-        return f"Status: {ci_state.get('status', 'calibrating')}", EMOTION_SUBTEXT
+        return f"Status: {ci_state.get('status', 'waiting for pose')}", EMOTION_SUBTEXT
 
     area_ratio = float(ci_state.get("area_ratio", 1.0))
     if area_ratio < 1.0 - CI_AREA_TOLERANCE:
@@ -546,7 +546,7 @@ def _draw_ci_bbox_overlay(
     metrics_text = (
         f"CI {ci_value:.3f}  area {area_ratio:.2f}x ref"
         if bool(ci_state.get("calibrated", False))
-        else f"Area {area_ratio:.2f}x of current ref"
+        else f"Area {area_ratio:.2f}x of live ref"
     )
 
     cv2.putText(
@@ -561,7 +561,7 @@ def _draw_ci_bbox_overlay(
     )
     cv2.putText(
         frame_bgr,
-        "Gray = calibration ref",
+        "Gray = reference box",
         (panel_left + 12, panel_top + 50),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.45,
@@ -632,7 +632,7 @@ def _draw_emotion_overlay(
     )
 
     if not ranked:
-        status_text = "Calibrating movement baseline..." if not extractor.is_calibrated() else "Emotion unavailable"
+        status_text = "Waiting for pose..." if not extractor.is_calibrated() else "Emotion unavailable"
         cv2.putText(
             frame_bgr,
             status_text,

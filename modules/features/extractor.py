@@ -4,7 +4,7 @@ LMA Feature Extraction (Module 2)
 Landmark list in -> effort dict out.
 
 Alignment with literature:
-Camurri et al. 2000  - EyesWeb: system architecture, calibration per person,
+Camurri et al. 2000  - EyesWeb: system architecture, person-relative
                         Laban effort dimensions, kinesphere / personal space.
 Camurri et al. 2004  - EyesWeb Expressive Gesture Processing Library:
                         QoM (Silhouette Motion Image proxy), Contraction Index
@@ -18,8 +18,8 @@ Laban Effort dimensions produced:
 weight  : strong (1) ↔ light (0)
           Proxy: QoM (active force) blended with static tension (held force).
           Static tension captures heavy stillness that QoM misses.
-          Normalised via calibration-relative sigmoid — stable against
-          the person's neutral baseline, not their recent activity peak.
+          Normalised via running person-relative sigmoid — stable against
+          the person's own history, not their recent activity peak.
 
 time    : sudden (1) ↔ sustained (0)
           Proxy: impulsiveness (variance of distal-joint speed over 20 frames)
@@ -33,18 +33,18 @@ flow    : free (1) ↔ bound (0)
           Proxy: fluency (inverse jerk, captures free/continuous quality)
           blended with an inverted bound-flow ratio (fraction of frames where
           acceleration opposes velocity = active braking = bound flow).
-          Normalised via calibration-relative sigmoid — same rationale as weight.
+          Normalised via running person-relative sigmoid — same rationale as weight.
 
 Normalisation note
 ------------------
-All four Laban dimensions use calibration-relative sigmoid normalisation.
-Rolling percentile normalisation was previously used for weight and flow but
-caused a systematic bias: after sustained high-energy activity, the rolling
-window recalibrated upward so that even moderately calm movement read as
-sadness-like (low weight, low flow). Calibration-relative normalisation is
-stable — it always measures against the neutral standing baseline captured
-at session start, so the absolute emotional character of a movement is
-preserved regardless of what came before it.
+All four Laban dimensions use person-relative sigmoid normalisation backed by
+running session statistics. Rolling percentile normalisation was previously
+used for weight and flow but caused a systematic bias: after sustained
+high-energy activity, the rolling window recalibrated upward so that even
+moderately calm movement read as sadness-like (low weight, low flow). The
+running baseline used here avoids locking onto an arbitrary startup window
+while still keeping the scores relative to the current mover rather than to a
+global threshold.
 
 Additional:
 qom, fluency, impulsiveness, vel_var, directness, ci,
@@ -62,7 +62,10 @@ from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
-CALIBRATION_FRAMES = 30
+# Kept for API compatibility. Startup calibration is no longer performed.
+CALIBRATION_FRAMES = 0
+MIN_REFERENCE_VISIBLE_BODY_JOINTS = 8
+MIN_REFERENCE_AREA_RATIO = 0.0015
 RAW_SIGNAL_KEYS = (
     "weight",
     "time",
@@ -127,6 +130,26 @@ class _BodyBox:
     area: float
     center_x: float
     center_y: float
+
+
+@dataclass
+class _RunningStats:
+    count: int = 0
+    mean: float = 0.0
+    m2: float = 0.0
+
+    def update(self, value: float) -> None:
+        self.count += 1
+        delta = value - self.mean
+        self.mean += delta / self.count
+        delta2 = value - self.mean
+        self.m2 += delta * delta2
+
+    def as_tuple(self) -> Tuple[float, float]:
+        if self.count <= 0:
+            return 0.0, 0.0
+        variance = self.m2 / self.count
+        return float(self.mean), float(np.sqrt(max(variance, 0.0)))
 
 
 def _to_points(landmarks: Iterable) -> List[_Point]:
@@ -261,7 +284,7 @@ def _compute_ci(
 ) -> float:
     """
     Contraction Index: how contracted the body is relative to its own
-    maximum expansion seen during calibration.
+    maximum expansion seen so far in the session.
     1.0 = fully contracted, 0.0 = fully expanded.
     (Camurri et al. 2004: bounding-box method, personal-space concept)
     """
@@ -366,11 +389,11 @@ def _compute_directness(trails: Dict[int, Deque[Tuple[float, float]]]) -> float:
 
 def _normalize_calib(key: str, value: float, calib_stats: Dict[str, Tuple[float, float]]) -> float:
     """
-    Z-score against calibration baseline, pushed through sigmoid → [0, 1].
-    Values near the calibration mean return ~0.5.
+    Z-score against the running person-relative baseline, pushed through
+    sigmoid → [0, 1]. Values near the baseline mean return ~0.5.
     Values significantly above return values approaching 1.
     Person-relative, time-stable.
-    (Camurri et al. 2000: calibration to individual's parameters)
+    (Camurri et al. 2000: normalisation to individual's parameters)
     """
     if key not in calib_stats:
         return 0.5
@@ -386,7 +409,7 @@ class LMAExtractor:
     Extracts Laban Movement Analysis Effort dimensions from a stream of
     MediaPipe pose landmarks.
 
-    Outputs (all normalised to [0, 1] via calibration-relative sigmoid):
+    Outputs (all normalised to [0, 1] via person-relative sigmoid):
         weight  - strong (1) ↔ light (0)
         time    - sudden (1) ↔ sustained (0)
         space   - direct (1) ↔ indirect (0)
@@ -404,7 +427,7 @@ class LMAExtractor:
     ):
         self.frame_width  = frame_width
         self.frame_height = frame_height
-        self.calibration_frames = max(1, int(calibration_frames))
+        self.calibration_frames = max(0, int(calibration_frames))
         self.debug = debug
 
         self._csv_path: Optional[str] = None
@@ -412,10 +435,8 @@ class LMAExtractor:
         self._csv_file   = None
 
         self._frame_count = 0
-        self._calib_collecting = True
-        self._calib_frames_collected = 0
+        self._baseline_samples = 0
         self._max_area: Optional[float] = None
-        self._baseline_area_accum: List[float] = []
         self._body_box: Optional[_BodyBox] = None
         self._reference_body_box: Optional[_BodyBox] = None
 
@@ -439,28 +460,28 @@ class LMAExtractor:
             i: deque(maxlen=10) for i in range(33)
         }
 
-        # Calibration raw accumulator and final stats
-        self._calib_raw: Dict[str, List[float]] = {
-            "qom":            [],
-            "static_tension": [],
-            "impulsiveness":  [],
-            "vel_var":        [],
-            "directness":     [],
-            "ci":             [],
-            "fluency":        [],
-            "bound_ratio":    [],
+        # Running person-relative baseline stats.
+        self._calib_raw: Dict[str, _RunningStats] = {
+            "qom":            _RunningStats(),
+            "static_tension": _RunningStats(),
+            "impulsiveness":  _RunningStats(),
+            "vel_var":        _RunningStats(),
+            "directness":     _RunningStats(),
+            "ci":             _RunningStats(),
+            "fluency":        _RunningStats(),
+            "bound_ratio":    _RunningStats(),
         }
         self._calib_stats: Optional[Dict[str, Tuple[float, float]]] = None
 
     def is_calibrated(self) -> bool:
-        return self._calib_stats is not None and not self._calib_collecting
+        return self._reference_body_box is not None
 
     def get_calibration_stats(self) -> Dict[str, Tuple[float, float]]:
         return self._calib_stats or {}
 
     def get_status(self) -> str:
-        if self._calib_collecting:
-            return f"calibrating ({self._calib_frames_collected}/{self.calibration_frames})"
+        if not self.is_calibrated():
+            return "waiting for pose"
         return "live"
 
     def get_ci_overlay_state(self) -> Optional[Dict[str, float | bool | str]]:
@@ -502,6 +523,32 @@ class LMAExtractor:
             self._csv_writer = None
             self._csv_path   = None
 
+    def _has_reference_pose(
+        self,
+        vis_mask: np.ndarray,
+        body_box: Optional[_BodyBox],
+        norm_factor: float,
+    ) -> bool:
+        if body_box is None or norm_factor <= 1.0:
+            return False
+        visible_body_joints = int(np.count_nonzero(vis_mask[BODY_JOINTS]))
+        if visible_body_joints < MIN_REFERENCE_VISIBLE_BODY_JOINTS:
+            return False
+        min_area = float(self.frame_width * self.frame_height) * MIN_REFERENCE_AREA_RATIO
+        return body_box.area >= min_area
+
+    def _refresh_calibration_stats(self) -> None:
+        self._calib_stats = {
+            key: stats.as_tuple()
+            for key, stats in self._calib_raw.items()
+        }
+
+    def _update_running_baseline(self, raw_signals: Dict[str, float]) -> None:
+        for key, value in raw_signals.items():
+            self._calib_raw[key].update(float(value))
+        self._baseline_samples += 1
+        self._refresh_calibration_stats()
+
 
     def update(self, landmarks: List, frame_index: int) -> Optional[Dict[str, float]]:
         points = _to_points(landmarks)
@@ -525,8 +572,20 @@ class LMAExtractor:
             curr_xy[i, 0] = self._kalman_x[i]
             curr_xy[i, 1] = self._kalman_y[i]
 
+        body_box = _compute_body_box(curr_xy, vis_mask)
+        self._body_box = body_box
+
         # 2. Body-size normalisation factor (Guo et al. 2022)
         norm_factor = _hip_to_knee_px(curr_xy, vis_mask)
+        has_reference_pose = self._has_reference_pose(vis_mask, body_box, norm_factor)
+
+        if not self.is_calibrated() and not has_reference_pose:
+            self._frame_count += 1
+            return None
+
+        if has_reference_pose and body_box is not None and body_box.area >= (self._max_area or 0.0):
+            self._max_area = body_box.area
+            self._reference_body_box = body_box
 
         # 3. Trails for Directness Index
         for i in range(33):
@@ -564,9 +623,6 @@ class LMAExtractor:
         vel_var = _compute_velocity_variance(vel_mag / max(norm_factor, 1.0), vis_mask)
 
         # 10. Contraction Index (→ Shape; used internally, not blended into Space)
-        # Calibration max area updated during calibration phase below.
-        body_box = _compute_body_box(curr_xy, vis_mask)
-        self._body_box = body_box
         ci = _compute_ci(body_box, self._max_area)
 
         # 11. Static tension (→ Weight)
@@ -580,52 +636,18 @@ class LMAExtractor:
         self._prev_vel = vel
         self._prev_acc = acc
 
-        # 14. Body bounding-box area for CI calibration
+        # 14. Body bounding-box area for CI tracking
         area = body_box.area if body_box is not None else 1e-6
 
-        # 15. Calibration phase - collect baseline statistics
-        if self._calib_collecting:
-            self._baseline_area_accum.append(area)
-            if area >= (self._max_area or 0.0):
-                self._max_area = area
-                self._reference_body_box = body_box
-            # Recompute CI with the growing max_area
-            ci = _compute_ci(body_box, self._max_area)
-
-            self._calib_raw["qom"].append(qom)
-            self._calib_raw["static_tension"].append(static_tension)
-            self._calib_raw["impulsiveness"].append(impulsiveness)
-            self._calib_raw["vel_var"].append(vel_var)
-            self._calib_raw["directness"].append(directness)
-            self._calib_raw["ci"].append(ci)
-            self._calib_raw["fluency"].append(fluency)
-            self._calib_raw["bound_ratio"].append(bound_ratio)
-
-            self._calib_frames_collected += 1
-
-            if self._calib_frames_collected >= self.calibration_frames:
-                self._calib_collecting = False
-                self._max_area = float(np.max(self._baseline_area_accum))
-                self._calib_stats = {}
-                for k, vals in self._calib_raw.items():
-                    arr = np.array(vals, dtype=np.float32)
-                    self._calib_stats[k] = (float(np.mean(arr)), float(np.std(arr)))
-                if self.debug:
-                    print(f"[LMA] Calibration complete. Stats: {self._calib_stats}")
-
-            self._frame_count += 1
-            return None  # no output during calibration
-
-        # 16. Normalise - calibration-relative sigmoid for all four dimensions.
+        # 15. Normalise - person-relative sigmoid for all four dimensions.
         #
         # Rolling percentile normalisation has been removed from weight and
         # flow. It caused systematic sadness bias: after sustained activity
         # the rolling window recalibrated upward, making rest between bursts
-        # read as low-weight/low-flow. Calibration-relative sigmoid is
-        # stable - always measured against the neutral baseline from
-        # session start.
+        # read as low-weight/low-flow. The running person-relative baseline
+        # avoids that drift without hard-locking onto the first frames.
 
-        cs = self._calib_stats  # shorthand
+        cs = self._calib_stats or {}
 
         qom_n     = _normalize_calib("qom",            qom,            cs)
         tension_n = _normalize_calib("static_tension", static_tension, cs)
@@ -651,7 +673,21 @@ class LMAExtractor:
         bound_n   = _normalize_calib("bound_ratio", bound_ratio, cs)
         flow = float(np.clip(0.6 * fluency_n + 0.4 * (1.0 - bound_n), 0.0, 1.0))
 
-        # 17. Assemble output
+        if has_reference_pose:
+            self._update_running_baseline(
+                {
+                    "qom": qom,
+                    "static_tension": static_tension,
+                    "impulsiveness": impulsiveness,
+                    "vel_var": vel_var,
+                    "directness": directness,
+                    "ci": ci,
+                    "fluency": fluency,
+                    "bound_ratio": bound_ratio,
+                }
+            )
+
+        # 16. Assemble output
         output: Dict[str, float] = {
             # Four Laban Effort dimensions.
             "weight": weight,
@@ -669,7 +705,7 @@ class LMAExtractor:
             "ci":             ci,
         }
 
-        # 18. Optional CSV logging
+        # 17. Optional CSV logging
         if self._csv_writer is not None:
             timestamp_ms = (frame_index / 30.0) * 1000.0
             self._csv_writer.writerow([
@@ -684,12 +720,13 @@ class LMAExtractor:
                 f"t={output['time']:.2f} fl={output['flow']:.2f}"
             )
 
-        # 19. Optional debug payload
+        # 18. Optional debug payload
         if self.debug:
             output["debug"] = {
                 "norm_factor_px": norm_factor,
                 "body_area_px2":  area,
                 "max_area_px2":   self._max_area,
+                "baseline_samples": self._baseline_samples,
                 "calib_stats":    self._calib_stats,
                 "status":         self.get_status(),
             }
