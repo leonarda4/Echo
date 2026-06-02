@@ -14,8 +14,6 @@ from typing import Deque, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
-# Kept for API compatibility. Startup calibration is no longer performed.
-CALIBRATION_FRAMES = 0
 MIN_REFERENCE_VISIBLE_BODY_JOINTS = 8
 MIN_REFERENCE_AREA_RATIO = 0.0015
 RAW_SIGNAL_KEYS = (
@@ -374,19 +372,16 @@ class LMAExtractor:
         self,
         frame_width: int,
         frame_height: int,
-        calibration_frames: int = CALIBRATION_FRAMES,
         debug: bool = False,
     ):
         self.frame_width  = frame_width
         self.frame_height = frame_height
-        self.calibration_frames = max(0, int(calibration_frames))
         self.debug = debug
 
         self._csv_path: Optional[str] = None
         self._csv_writer = None
         self._csv_file   = None
 
-        self._frame_count = 0
         self._baseline_samples = 0
         self._max_area: Optional[float] = None
         self._body_box: Optional[_BodyBox] = None
@@ -501,7 +496,6 @@ class LMAExtractor:
         self._baseline_samples += 1
         self._refresh_calibration_stats()
 
-
     def update(self, landmarks: List, frame_index: int) -> Optional[Dict[str, float]]:
         points = _to_points(landmarks)
         if len(points) != 33:
@@ -532,7 +526,6 @@ class LMAExtractor:
         has_reference_pose = self._has_reference_pose(vis_mask, body_box, norm_factor)
 
         if not self.is_calibrated() and not has_reference_pose:
-            self._frame_count += 1
             return None
 
         if has_reference_pose and body_box is not None and body_box.area >= (self._max_area or 0.0):
@@ -683,5 +676,4 @@ class LMAExtractor:
                 "status":         self.get_status(),
             }
 
-        self._frame_count += 1
         return output

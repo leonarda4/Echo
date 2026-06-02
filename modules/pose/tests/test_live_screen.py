@@ -15,8 +15,8 @@ def test_live_screen_server_serves_page_and_latest_state():
         {
             "emotion": "happiness",
             "soundscape": {
-                "id": "joyful",
-                "name": "Joyful",
+                "id": "happiness",
+                "name": "Happiness",
                 "description": "Bright major arpeggios",
             },
             "point": {"weight": 0.5, "ci": 0.2, "time": 0.7, "flow": 0.8},
@@ -35,7 +35,7 @@ def test_live_screen_server_serves_page_and_latest_state():
 
         assert "Echo Live Screen" in html
         assert state["classification"]["emotion"] == "happiness"
-        assert state["soundscape"]["soundscape"]["id"] == "joyful"
+        assert state["soundscape"]["soundscape"]["id"] == "happiness"
         assert "previewImage" not in state
     finally:
         server.close()

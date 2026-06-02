@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "lib": ["ES2020", "DOM", "DOM.Iterable"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "isolatedModules": true,
+    "resolveJsonModule": true,
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "paths": {
+      "react": ["../The noise lab/node_modules/@types/react/index.d.ts"],
+      "react/jsx-runtime": ["../The noise lab/node_modules/@types/react/jsx-runtime.d.ts"],
+      "react-dom/client": ["../The noise lab/node_modules/@types/react-dom/client.d.ts"],
+      "tone": ["../Atmospheric Soundscapes/node_modules/tone/build/esm/index.d.ts"]
+    }
+  },
+  "include": [
+    "modules/pose/live_screen_client.tsx",
+    "modules/pose/noise_portable.d.ts"
+  ]
+}

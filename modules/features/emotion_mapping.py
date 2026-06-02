@@ -34,11 +34,11 @@ import numpy as np
 # ---------------------------------------------------------------------------
 EMOTION_PROTOTYPES: Dict[str, np.ndarray] = {
     "sadness":   np.array([0.20, 0.75, 0.15, 0.25], dtype=np.float32),
-    "serenity":  np.array([0.20, 0.20, 0.20, 0.75], dtype=np.float32),
-    "happiness": np.array([0.60, 0.20, 0.60, 0.70], dtype=np.float32),
-    "anger":     np.array([0.75, 0.25, 0.70, 0.20], dtype=np.float32),
-    "determination": np.array([0.75, 0.45, 0.25, 0.30], dtype=np.float32),
-    "fear":      np.array([0.55, 0.70, 0.70, 0.20], dtype=np.float32)
+    "serenity":  np.array([0.25, 0.25, 0.20, 0.80], dtype=np.float32),
+    "happiness": np.array([0.70, 0.20, 0.55, 0.75], dtype=np.float32),
+    "anger":     np.array([0.70, 0.40, 0.70, 0.25], dtype=np.float32),
+    "fear":      np.array([0.55, 0.75, 0.78, 0.20], dtype=np.float32),
+    "determination": np.array([0.80, 0.35, 0.50, 0.35], dtype=np.float32),
 }
 EMOTION_NAMES = tuple(EMOTION_PROTOTYPES.keys())
 
@@ -55,7 +55,7 @@ WINDOW_BY_EMOTION: Dict[str, int] = {
     "sadness": 90,
     "serenity": 90,
     "happiness": 75,
-    "anger": 45,
+    "anger": 30,
     "fear": 45,
     "determination": 60,
 }
@@ -77,9 +77,9 @@ SUMMARISATION_WEIGHTS: Dict[str, Tuple[float, float]] = {
     "sadness": (0.80, 0.20),
     "serenity": (0.80, 0.20),
     "happiness": (0.65, 0.35),
-    "anger": (0.35, 0.65),
+    "anger": (0.20, 0.80),
     "fear": (0.40, 0.60),
-    "determination": (0.60, 0.40),
+    "determination": (0.40, 0.60),
 }
 PEAK_PERCENTILE = 90
 
@@ -87,6 +87,7 @@ PEAK_PERCENTILE = 90
 HYSTERESIS_FRAMES = 20
 IMMEDIATE_SWITCH_MULTIPLIER = 1.4
 HYSTERESIS_CONFIDENCE_DECAY = 0.95
+
 
 
 def _weighted_distance(point: np.ndarray, prototype: np.ndarray) -> float:
@@ -200,49 +201,6 @@ def _decay_winner_scores(
     )
     decayed[winner] = max(decayed[winner] * decay, runner_up + 1e-6)
     return _normalize_scores(decayed)
-
-
-def _classify_point(
-    point: np.ndarray,
-    temperature: float = SOFTMAX_TEMPERATURE,
-) -> Dict[str, object]:
-    """Classify a single 4-D point in emotion space."""
-    scores, best = _score_emotions(
-        {name: point for name in EMOTION_NAMES},
-        temperature=temperature,
-    )
-
-    return {
-        "emotion": best,
-        "confidence": scores[best],
-        "scores": scores,
-        "point": _point_payload(point),
-    }
-
-
-def classify_emotion_soft(
-    weight: float,
-    ci: float,
-    all_four: Optional[Mapping[str, float]] = None,
-) -> Dict[str, object]:
-    """
-    Backward-compatible single-frame emotion classification.
-
-    `all_four` may include `time` and `flow` alongside the legacy effort
-    values. `space` is accepted but unused because the updated classifier
-    maps onto `(weight, ci, time, flow)` space.
-    """
-    features = dict(all_four or {})
-    point = np.array(
-        [
-            float(features.get("weight", weight)),
-            float(features.get("ci", ci)),
-            float(features.get("time", 0.5)),
-            float(features.get("flow", 0.5)),
-        ],
-        dtype=np.float32,
-    )
-    return _classify_point(point)
 
 
 class EmotionClassifier:

@@ -6,8 +6,9 @@ import tabsContentData from "../../../The noise lab/data/tabs-content.json";
 import {
   EchoPresetFullscreenVisualizer,
   type EchoClassifierOutput,
+  type PortablePreset,
   type PortableTabsContentPayload,
-} from "../../../The noise lab/src/portable/EmotionalNoisePortable";
+} from "./noise_portable.js";
 
 type SoundscapeDefaults = {
   enabledParts?: Record<string, boolean>;
@@ -30,7 +31,22 @@ type LiveStatePayload = {
   status?: string;
   calibrated?: boolean;
   classification?: EchoClassifierOutput | null;
+  effort?: Partial<EchoClassifierOutput["point"]> | null;
   soundscape?: LiveSoundscapePayload | null;
+};
+
+type DisposableNode = {
+  dispose?: () => void;
+};
+
+type Rampable = {
+  rampTo?: (next: number, duration: number) => unknown;
+  value?: unknown;
+};
+
+type ReleasableVoice = {
+  releaseAll?: Function;
+  triggerRelease?: Function;
 };
 
 type SessionPart = {
@@ -43,7 +59,7 @@ type SessionPart = {
 };
 
 type SessionHandle = {
-  add<T>(node: T): T;
+  add<T extends DisposableNode>(node: T): T;
   addCleanup(task: () => void): void;
   createPart(id: string, destinationNode: Tone.ToneAudioNode): SessionPart;
   dispose(): void;
@@ -59,15 +75,9 @@ const LIVE_STATE_ENDPOINT = "/api/echo-screen-state";
 const LIVE_POLL_INTERVAL_MS = 120;
 const TRANSPORT_BPM = 76;
 const START_DELAY = "+0.05";
-const FALLBACK_SOUNDSCAPE_BY_EMOTION: Record<string, string> = {
-  happiness: "joyful",
-  joy: "joyful",
-  serenity: "serene",
-  sadness: "sad",
-  determination: "determined",
-  anger: "angry",
-  fear: "fearful",
-};
+const LIVE_MOVEMENT_SPEED_RANGE = { min: 0, max: 2.5 };
+const LIVE_TIME_INFLUENCE_RANGE = { min: 0, max: 1.5 };
+const LIVE_GRADIENT_SCALE_RANGE = { min: 0.25, max: 2.5 };
 const PAGE_STYLE = `
   html, body, #root {
     margin: 0;
@@ -90,16 +100,121 @@ const PAGE_STYLE = `
   }
 `;
 
+function clamp(value: number, min: number, max: number) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function mapUnitToRange(
+  value: number,
+  min: number,
+  max: number,
+) {
+  return min + (max - min) * clamp(value, 0, 1);
+}
+
+function blendToward(
+  base: number,
+  target: number,
+  amount: number,
+) {
+  return base + (target - base) * amount;
+}
+
+function coerceLivePoint(
+  point: Partial<EchoClassifierOutput["point"]> | null | undefined,
+): EchoClassifierOutput["point"] | undefined {
+  if (!point) {
+    return undefined;
+  }
+
+  const weight = Number(point.weight);
+  const ci = Number(point.ci);
+  const time = Number(point.time);
+  const flow = Number(point.flow);
+
+  if (![weight, ci, time].every(Number.isFinite)) {
+    return undefined;
+  }
+
+  return {
+    weight: clamp(weight, 0, 1),
+    ci: clamp(ci, 0, 1),
+    time: clamp(time, 0, 1),
+    flow: Number.isFinite(flow) ? clamp(flow, 0, 1) : 0.5,
+  };
+}
+
+function applyLivePointToPreset(
+  preset: PortablePreset,
+  classification: EchoClassifierOutput | null | undefined,
+): PortablePreset {
+  const point = coerceLivePoint(classification?.point);
+  if (!point) {
+    return preset;
+  }
+
+  const movementSpeedTarget = mapUnitToRange(
+    point.weight,
+    LIVE_MOVEMENT_SPEED_RANGE.min,
+    LIVE_MOVEMENT_SPEED_RANGE.max,
+  );
+  const timeInfluenceTarget = mapUnitToRange(
+    point.time,
+    LIVE_TIME_INFLUENCE_RANGE.min,
+    LIVE_TIME_INFLUENCE_RANGE.max,
+  );
+  const gradientScaleTarget = mapUnitToRange(
+    point.ci,
+    LIVE_GRADIENT_SCALE_RANGE.min,
+    LIVE_GRADIENT_SCALE_RANGE.max,
+  );
+
+  return {
+    ...preset,
+    noise: {
+      ...preset.noise,
+      params: {
+        ...preset.noise.params,
+        timeInfluence: clamp(
+          blendToward(
+            preset.noise.params.timeInfluence,
+            timeInfluenceTarget,
+            0.75,
+          ),
+          LIVE_TIME_INFLUENCE_RANGE.min,
+          LIVE_TIME_INFLUENCE_RANGE.max,
+        ),
+      },
+    },
+    gradient: {
+      ...preset.gradient,
+      params: {
+        ...preset.gradient.params,
+        movementSpeed: clamp(
+          blendToward(
+            preset.gradient.params.movementSpeed,
+            movementSpeedTarget,
+            0.8,
+          ),
+          LIVE_MOVEMENT_SPEED_RANGE.min,
+          LIVE_MOVEMENT_SPEED_RANGE.max,
+        ),
+        gradientScale: clamp(
+          blendToward(
+            preset.gradient.params.gradientScale,
+            gradientScaleTarget,
+            0.7,
+          ),
+          LIVE_GRADIENT_SCALE_RANGE.min,
+          LIVE_GRADIENT_SCALE_RANGE.max,
+        ),
+      },
+    },
+  };
+}
+
 function ramp(
-  signal:
-    | Tone.Signal<number>
-    | Tone.Param<Tone.Unit.Frequency>
-    | Tone.Param<Tone.Unit.Decibels>
-    | Tone.Param<Tone.Unit.NormalRange>
-    | Tone.Param<Tone.Unit.Time>
-    | Tone.Gain["gain"]
-    | undefined
-    | null,
+  signal: Rampable | undefined | null,
   value: number,
   seconds = 0.2,
 ) {
@@ -132,10 +247,7 @@ function safeStop(node: { stop?: (time?: number) => void } | null | undefined, t
 }
 
 function releaseVoice(
-  voice:
-    | { releaseAll?: () => void; triggerRelease?: () => void }
-    | null
-    | undefined,
+  voice: ReleasableVoice | null | undefined,
 ) {
   try {
     voice?.releaseAll?.();
@@ -158,13 +270,13 @@ function setToneOptions(node: { set?: (options: object) => void } | null | undef
 
 function createSession(destination: Tone.ToneAudioNode): SessionHandle {
   const output = new Tone.Gain(0).connect(destination);
-  const nodes: Array<{ dispose?: () => void }> = [output];
+  const nodes: DisposableNode[] = [output];
   const parts = new Map<string, SessionPart>();
   const cleanup: Array<() => void> = [];
   let disposed = false;
   let disposeTimer = 0;
 
-  function add<T extends { dispose?: () => void }>(node: T): T {
+  function add<T extends DisposableNode>(node: T): T {
     nodes.push(node);
     return node;
   }
@@ -245,6 +357,17 @@ function createSession(destination: Tone.ToneAudioNode): SessionHandle {
   };
 }
 
+function addStartedLoop(
+  session: SessionHandle,
+  interval: Tone.Unit.Time,
+  callback: (time: number) => void,
+) {
+  const loop = session.add(new Tone.Loop(callback, interval));
+  loop.start(START_DELAY);
+  session.addCleanup(() => safeStop(loop));
+  return loop;
+}
+
 function bindEnvelopeControl(
   part: SessionPart,
   controlId: string,
@@ -270,7 +393,7 @@ function bindFilterEnvelopeControl(
 function bindVolumeControl(
   part: SessionPart,
   controlId: string,
-  node: { volume?: Tone.Param<Tone.Unit.Decibels> },
+  node: { volume?: Rampable | null },
   seconds = 0.12,
 ) {
   part.bindControl(controlId, (value) => {
@@ -281,12 +404,7 @@ function bindVolumeControl(
 function bindSignalControl(
   part: SessionPart,
   controlId: string,
-  signal:
-    | Tone.Signal<number>
-    | Tone.Param<Tone.Unit.Frequency>
-    | Tone.Param<Tone.Unit.NormalRange>
-    | undefined
-    | null,
+  signal: Rampable | undefined | null,
   seconds = 0.12,
 ) {
   part.bindControl(controlId, (value) => {
@@ -294,7 +412,7 @@ function bindSignalControl(
   });
 }
 
-function buildJoyful(destination: Tone.ToneAudioNode): SessionHandle {
+function buildHappiness(destination: Tone.ToneAudioNode): SessionHandle {
   const session = createSession(destination);
   const reverb = session.add(new Tone.Reverb({ decay: 3.8, wet: 0.42 }).connect(session.output));
   const chorus = session.add(new Tone.Chorus(3.5, 2.5, 0.32).connect(reverb));
@@ -337,38 +455,30 @@ function buildJoyful(destination: Tone.ToneAudioNode): SessionHandle {
   let arpStep = 0;
   let padStep = 0;
 
-  const leadLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!leadPart.enabled) {
-        return;
-      }
-      lead.triggerAttackRelease(arpNotes[arpStep % arpNotes.length], "8n", time, 0.9);
-      arpStep += 1;
-    }, "8n"),
-  );
+  addStartedLoop(session, "8n", (time) => {
+    if (!leadPart.enabled) {
+      return;
+    }
+    lead.triggerAttackRelease(arpNotes[arpStep % arpNotes.length], "8n", time, 0.9);
+    arpStep += 1;
+  });
 
-  const padLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!padPart.enabled) {
-        return;
-      }
-      pad.triggerAttackRelease(padChords[padStep % padChords.length], "2m", time, 0.5);
-      padStep += 1;
-    }, "1m"),
-  );
+  addStartedLoop(session, "1m", (time) => {
+    if (!padPart.enabled) {
+      return;
+    }
+    pad.triggerAttackRelease(padChords[padStep % padChords.length], "2m", time, 0.5);
+    padStep += 1;
+  });
 
   leadPart.onDisable = () => releaseVoice(lead);
   padPart.onDisable = () => releaseVoice(pad);
 
-  leadLoop.start(START_DELAY);
-  padLoop.start(START_DELAY);
-  session.addCleanup(() => safeStop(leadLoop));
-  session.addCleanup(() => safeStop(padLoop));
   session.fadeIn();
   return session;
 }
 
-function buildSerene(destination: Tone.ToneAudioNode): SessionHandle {
+function buildSerenity(destination: Tone.ToneAudioNode): SessionHandle {
   const session = createSession(destination);
   const reverb = session.add(new Tone.Reverb({ decay: 6.2, wet: 0.7 }).connect(session.output));
   const delay = session.add(new Tone.FeedbackDelay("4n", 0.28).connect(reverb));
@@ -411,38 +521,30 @@ function buildSerene(destination: Tone.ToneAudioNode): SessionHandle {
   let droneStep = 0;
   let motionStep = 0;
 
-  const droneLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!dronePart.enabled) {
-        return;
-      }
-      drone.triggerAttackRelease(droneChords[droneStep % droneChords.length], "3m", time, 0.45);
-      droneStep += 1;
-    }, "2m"),
-  );
+  addStartedLoop(session, "2m", (time) => {
+    if (!dronePart.enabled) {
+      return;
+    }
+    drone.triggerAttackRelease(droneChords[droneStep % droneChords.length], "3m", time, 0.45);
+    droneStep += 1;
+  });
 
-  const motionLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!motionPart.enabled) {
-        return;
-      }
-      motion.triggerAttackRelease(motionNotes[motionStep % motionNotes.length], "1n", time, 0.34);
-      motionStep += 1;
-    }, "2n"),
-  );
+  addStartedLoop(session, "2n", (time) => {
+    if (!motionPart.enabled) {
+      return;
+    }
+    motion.triggerAttackRelease(motionNotes[motionStep % motionNotes.length], "1n", time, 0.34);
+    motionStep += 1;
+  });
 
   dronePart.onDisable = () => releaseVoice(drone);
   motionPart.onDisable = () => releaseVoice(motion);
 
-  droneLoop.start(START_DELAY);
-  motionLoop.start(START_DELAY);
-  session.addCleanup(() => safeStop(droneLoop));
-  session.addCleanup(() => safeStop(motionLoop));
   session.fadeIn();
   return session;
 }
 
-function buildSad(destination: Tone.ToneAudioNode): SessionHandle {
+function buildSadness(destination: Tone.ToneAudioNode): SessionHandle {
   const session = createSession(destination);
   const reverb = session.add(new Tone.Reverb({ decay: 5, wet: 0.5 }).connect(session.output));
   const delay = session.add(new Tone.FeedbackDelay("8n", 0.34).connect(reverb));
@@ -486,38 +588,30 @@ function buildSad(destination: Tone.ToneAudioNode): SessionHandle {
   let melodyStep = 0;
   let padStep = 0;
 
-  const melodyLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!melodyPart.enabled) {
-        return;
-      }
-      melody.triggerAttackRelease(melodyNotes[melodyStep % melodyNotes.length], "2n", time, 0.68);
-      melodyStep += 1;
-    }, "2n"),
-  );
+  addStartedLoop(session, "2n", (time) => {
+    if (!melodyPart.enabled) {
+      return;
+    }
+    melody.triggerAttackRelease(melodyNotes[melodyStep % melodyNotes.length], "2n", time, 0.68);
+    melodyStep += 1;
+  });
 
-  const padLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!padPart.enabled) {
-        return;
-      }
-      pad.triggerAttackRelease(padChords[padStep % padChords.length], "2m", time, 0.42);
-      padStep += 1;
-    }, "1m"),
-  );
+  addStartedLoop(session, "1m", (time) => {
+    if (!padPart.enabled) {
+      return;
+    }
+    pad.triggerAttackRelease(padChords[padStep % padChords.length], "2m", time, 0.42);
+    padStep += 1;
+  });
 
   melodyPart.onDisable = () => releaseVoice(melody);
   padPart.onDisable = () => releaseVoice(pad);
 
-  melodyLoop.start(START_DELAY);
-  padLoop.start(START_DELAY);
-  session.addCleanup(() => safeStop(melodyLoop));
-  session.addCleanup(() => safeStop(padLoop));
   session.fadeIn();
   return session;
 }
 
-function buildDetermined(destination: Tone.ToneAudioNode): SessionHandle {
+function buildDetermination(destination: Tone.ToneAudioNode): SessionHandle {
   const session = createSession(destination);
   const reverb = session.add(new Tone.Reverb({ decay: 2.2, wet: 0.22 }).connect(session.output));
 
@@ -570,7 +664,6 @@ function buildDetermined(destination: Tone.ToneAudioNode): SessionHandle {
   const hat = session.add(
     new Tone.MetalSynth({
       volume: -26,
-      frequency: 220,
       envelope: { attack: 0.001, decay: 0.05, release: 0.01 },
       harmonicity: 4.1,
       modulationIndex: 18,
@@ -578,6 +671,7 @@ function buildDetermined(destination: Tone.ToneAudioNode): SessionHandle {
       octaves: 1.5,
     }).connect(percussionPart.gate),
   );
+  hat.frequency.value = 220;
 
   bindEnvelopeControl(bassPart, "attack", bass, "attack");
   bindFilterEnvelopeControl(bassPart, "punch", bass, "octaves");
@@ -591,9 +685,7 @@ function buildDetermined(destination: Tone.ToneAudioNode): SessionHandle {
   percussionPart.bindControl("snareDecay", (value) => {
     setToneOptions(snare, { envelope: { decay: value } });
   });
-  percussionPart.bindControl("hatTone", (value) => {
-    setToneOptions(hat, { frequency: value });
-  });
+  bindSignalControl(percussionPart, "hatTone", hat.frequency);
 
   const bassNotes = ["C2", "C2", "G1", "C2", "Eb2", "Eb2", "Bb1", "C2"];
   const leadChords = [
@@ -607,57 +699,45 @@ function buildDetermined(destination: Tone.ToneAudioNode): SessionHandle {
   let leadStep = 0;
   let percussionStep = 0;
 
-  const bassLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!bassPart.enabled) {
-        return;
-      }
-      bass.triggerAttackRelease(bassNotes[bassStep % bassNotes.length], "8n", time, 0.86);
-      bassStep += 1;
-    }, "8n"),
-  );
+  addStartedLoop(session, "8n", (time) => {
+    if (!bassPart.enabled) {
+      return;
+    }
+    bass.triggerAttackRelease(bassNotes[bassStep % bassNotes.length], "8n", time, 0.86);
+    bassStep += 1;
+  });
 
-  const leadLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!leadPart.enabled) {
-        return;
-      }
-      lead.triggerAttackRelease(leadChords[leadStep % leadChords.length], "8n", time, 0.52);
-      leadStep += 1;
-    }, "4n"),
-  );
+  addStartedLoop(session, "4n", (time) => {
+    if (!leadPart.enabled) {
+      return;
+    }
+    lead.triggerAttackRelease(leadChords[leadStep % leadChords.length], "8n", time, 0.52);
+    leadStep += 1;
+  });
 
-  const percussionLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!percussionPart.enabled) {
-        return;
-      }
-      const step = percussionStep % 8;
-      if (step === 0 || step === 4) {
-        kick.triggerAttackRelease("C1", "8n", time, 0.9);
-      }
-      if (step === 2 || step === 6) {
-        snare.triggerAttackRelease("16n", time, 0.5);
-      }
-      hat.triggerAttackRelease("32n", time, step % 2 === 0 ? 0.32 : 0.2);
-      percussionStep += 1;
-    }, "8n"),
-  );
+  addStartedLoop(session, "8n", (time) => {
+    if (!percussionPart.enabled) {
+      return;
+    }
+    const step = percussionStep % 8;
+    if (step === 0 || step === 4) {
+      kick.triggerAttackRelease("C1", "8n", time, 0.9);
+    }
+    if (step === 2 || step === 6) {
+      snare.triggerAttackRelease("16n", time, 0.5);
+    }
+    hat.triggerAttackRelease("32n", time, step % 2 === 0 ? 0.32 : 0.2);
+    percussionStep += 1;
+  });
 
   bassPart.onDisable = () => releaseVoice(bass);
   leadPart.onDisable = () => releaseVoice(lead);
 
-  bassLoop.start(START_DELAY);
-  leadLoop.start(START_DELAY);
-  percussionLoop.start(START_DELAY);
-  session.addCleanup(() => safeStop(bassLoop));
-  session.addCleanup(() => safeStop(leadLoop));
-  session.addCleanup(() => safeStop(percussionLoop));
   session.fadeIn();
   return session;
 }
 
-function buildAngry(destination: Tone.ToneAudioNode): SessionHandle {
+function buildAnger(destination: Tone.ToneAudioNode): SessionHandle {
   const session = createSession(destination);
   const filter = session.add(new Tone.Filter(1600, "lowpass").connect(session.output));
   const distortion = session.add(new Tone.Distortion(0.55).connect(filter));
@@ -703,37 +783,29 @@ function buildAngry(destination: Tone.ToneAudioNode): SessionHandle {
   let riffStep = 0;
   let noiseStep = 0;
 
-  const riffLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!riffPart.enabled) {
-        return;
-      }
-      riff.triggerAttackRelease(riffNotes[riffStep % riffNotes.length], "8n", time, 0.82);
-      riffStep += 1;
-    }, "8n"),
-  );
+  addStartedLoop(session, "8n", (time) => {
+    if (!riffPart.enabled) {
+      return;
+    }
+    riff.triggerAttackRelease(riffNotes[riffStep % riffNotes.length], "8n", time, 0.82);
+    riffStep += 1;
+  });
 
-  const noiseLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!noisePart.enabled) {
-        return;
-      }
-      noise.triggerAttackRelease(noiseStep % 2 === 0 ? "8n" : "16n", time, 0.42);
-      noiseStep += 1;
-    }, "4n"),
-  );
+  addStartedLoop(session, "4n", (time) => {
+    if (!noisePart.enabled) {
+      return;
+    }
+    noise.triggerAttackRelease(noiseStep % 2 === 0 ? "8n" : "16n", time, 0.42);
+    noiseStep += 1;
+  });
 
   riffPart.onDisable = () => releaseVoice(riff);
 
-  riffLoop.start(START_DELAY);
-  noiseLoop.start(START_DELAY);
-  session.addCleanup(() => safeStop(riffLoop));
-  session.addCleanup(() => safeStop(noiseLoop));
   session.fadeIn();
   return session;
 }
 
-function buildFearful(destination: Tone.ToneAudioNode): SessionHandle {
+function buildFear(destination: Tone.ToneAudioNode): SessionHandle {
   const session = createSession(destination);
   const reverb = session.add(new Tone.Reverb({ decay: 7.2, wet: 0.78 }).connect(session.output));
   const tremolo = session.add(new Tone.Tremolo(4, 0.5).connect(reverb));
@@ -801,56 +873,44 @@ function buildFearful(destination: Tone.ToneAudioNode): SessionHandle {
   let clusterStep = 0;
   let subStep = 0;
 
-  const clusterLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!clusterPart.enabled) {
-        return;
-      }
-      cluster.triggerAttackRelease(clusterChords[clusterStep % clusterChords.length], "2m", time, 0.35);
-      clusterStep += 1;
-    }, "1m"),
-  );
+  addStartedLoop(session, "1m", (time) => {
+    if (!clusterPart.enabled) {
+      return;
+    }
+    cluster.triggerAttackRelease(clusterChords[clusterStep % clusterChords.length], "2m", time, 0.35);
+    clusterStep += 1;
+  });
 
-  const subLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!subPart.enabled) {
-        return;
-      }
-      sub.triggerAttackRelease(subNotes[subStep % subNotes.length], "1m", time, 0.82);
-      subStep += 1;
-    }, "1m"),
-  );
+  addStartedLoop(session, "1m", (time) => {
+    if (!subPart.enabled) {
+      return;
+    }
+    sub.triggerAttackRelease(subNotes[subStep % subNotes.length], "1m", time, 0.82);
+    subStep += 1;
+  });
 
-  const stabsLoop = session.add(
-    new Tone.Loop((time) => {
-      if (!stabsPart.enabled || Math.random() > stabChance) {
-        return;
-      }
-      stabs.triggerAttackRelease(randomItem(stabNotes), "8n", time, 0.52);
-    }, "2n"),
-  );
+  addStartedLoop(session, "2n", (time) => {
+    if (!stabsPart.enabled || Math.random() > stabChance) {
+      return;
+    }
+    stabs.triggerAttackRelease(randomItem(stabNotes), "8n", time, 0.52);
+  });
 
   clusterPart.onDisable = () => releaseVoice(cluster);
   subPart.onDisable = () => releaseVoice(sub);
   stabsPart.onDisable = () => releaseVoice(stabs);
 
-  clusterLoop.start(START_DELAY);
-  subLoop.start(START_DELAY);
-  stabsLoop.start(START_DELAY);
-  session.addCleanup(() => safeStop(clusterLoop));
-  session.addCleanup(() => safeStop(subLoop));
-  session.addCleanup(() => safeStop(stabsLoop));
   session.fadeIn();
   return session;
 }
 
 const SOUND_BUILDERS: Record<string, (destination: Tone.ToneAudioNode) => SessionHandle> = {
-  joyful: buildJoyful,
-  serene: buildSerene,
-  sad: buildSad,
-  determined: buildDetermined,
-  angry: buildAngry,
-  fearful: buildFearful,
+  happiness: buildHappiness,
+  serenity: buildSerenity,
+  sadness: buildSadness,
+  determination: buildDetermination,
+  anger: buildAnger,
+  fear: buildFear,
 };
 
 class LiveSoundController {
@@ -859,7 +919,7 @@ class LiveSoundController {
   private lastPayload: LiveStatePayload | null = null;
   private masterLimiter: Tone.Limiter | null = null;
   private masterOutput: Tone.Gain | null = null;
-  private transport: Tone.Transport | null = null;
+  private transport: ReturnType<typeof Tone.getTransport> | null = null;
   private unlocked = false;
 
   async unlock() {
@@ -942,7 +1002,11 @@ class LiveSoundController {
     return this.unlocked;
   }
 
-  private applySoundscapeState(session: SessionHandle, payload: LiveStatePayload) {
+  private applySoundscapeState(session: SessionHandle, payload: LiveStatePayload | null) {
+    if (!payload) {
+      return;
+    }
+
     const defaults = payload.soundscape?.soundscape?.defaults;
     const enabledParts = defaults?.enabledParts ?? {};
     Object.entries(enabledParts).forEach(([partId, enabled]) => {
@@ -987,7 +1051,7 @@ class LiveSoundController {
   private resolveSoundId(payload: LiveStatePayload | null) {
     const directSoundId = payload?.soundscape?.soundscape?.id;
     if (directSoundId) {
-      return directSoundId;
+      return directSoundId.trim().toLowerCase();
     }
 
     const fallbackEmotion = payload?.classification?.emotion;
@@ -995,7 +1059,7 @@ class LiveSoundController {
       return null;
     }
 
-    return FALLBACK_SOUNDSCAPE_BY_EMOTION[fallbackEmotion] ?? null;
+    return fallbackEmotion.trim().toLowerCase();
   }
 }
 
@@ -1038,9 +1102,7 @@ function LiveScreenApp() {
           setLiveState(payload);
         }
       } catch {
-        if (!cancelled) {
-          setLiveState((previous) => previous);
-        }
+        // Keep the last rendered state until the next poll succeeds.
       } finally {
         if (!cancelled) {
           timer = window.setTimeout(poll, LIVE_POLL_INTERVAL_MS);
@@ -1063,8 +1125,17 @@ function LiveScreenApp() {
   }, []);
 
   const effectiveClassification = useMemo<EchoClassifierOutput | null>(() => {
+    const point = coerceLivePoint(
+      liveState?.classification?.point ?? liveState?.effort,
+    );
+
     if (liveState?.classification?.emotion) {
-      return liveState.classification;
+      return point
+        ? {
+            ...liveState.classification,
+            point,
+          }
+        : liveState.classification;
     }
 
     const emotion = liveState?.soundscape?.emotion ?? fallbackEmotion;
@@ -1076,6 +1147,7 @@ function LiveScreenApp() {
       emotion,
       confidence: 0,
       scores: { [emotion]: 1 },
+      point,
     };
   }, [fallbackEmotion, liveState]);
 
@@ -1139,8 +1211,9 @@ function LiveScreenApp() {
         classification={effectiveClassification}
         fallbackEmotion={fallbackEmotion}
         pixelRatioCap={Number.isFinite(pixelRatioCap) ? pixelRatioCap : 2}
-        selectionStrategy="first"
+        selectionStrategy="random"
         tabsContent={tabsContent}
+        transformPreset={applyLivePointToPreset}
       />
       {audioVisible ? (
         <button

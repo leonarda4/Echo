@@ -1,20 +1,30 @@
 import math
 
-from modules.features import EMOTION_PROTOTYPES, EmotionClassifier, classify_emotion_soft
+from modules.features import EMOTION_PROTOTYPES, EmotionClassifier
+
+
+def _classify_frame(point):
+    classifier = EmotionClassifier(
+        window=1,
+        min_frames=1,
+        hysteresis_frames=0,
+        window_by_emotion={emotion: 1 for emotion in EMOTION_PROTOTYPES},
+    )
+    result = classifier.update(point)
+    assert result is not None
+    return result
 
 
 def test_exact_prototype_point_selects_matching_emotion():
     prototype = EMOTION_PROTOTYPES["happiness"]
 
-    result = classify_emotion_soft(
-        weight=float(prototype[0]),
-        ci=float(prototype[1]),
-        all_four={
+    result = _classify_frame(
+        {
             "weight": float(prototype[0]),
             "ci": float(prototype[1]),
             "time": float(prototype[2]),
             "flow": float(prototype[3]),
-        },
+        }
     )
 
     assert result["emotion"] == "happiness"
@@ -23,22 +33,28 @@ def test_exact_prototype_point_selects_matching_emotion():
 
 
 def test_scores_are_normalized():
-    result = classify_emotion_soft(weight=0.7, ci=0.2)
+    result = _classify_frame(
+        {
+            "weight": 0.7,
+            "ci": 0.2,
+            "time": 0.5,
+            "flow": 0.5,
+        }
+    )
 
     assert math.isclose(sum(result["scores"].values()), 1.0, rel_tol=1e-9)
     assert 0.0 <= result["confidence"] <= 1.0
 
 
-def test_all_four_argument_is_accepted():
-    result = classify_emotion_soft(
-        weight=0.62,
-        ci=0.7,
-        all_four={
+def test_single_frame_classification_ignores_extra_effort_fields():
+    result = _classify_frame(
+        {
             "weight": 0.62,
+            "ci": 0.7,
             "time": 0.48,
             "space": 0.57,
             "flow": 0.34,
-        },
+        }
     )
 
     assert result["emotion"] in EMOTION_PROTOTYPES

@@ -18,8 +18,8 @@ def test_load_soundscape_presets_contains_all_six_emotions():
         "sadness",
         "serenity",
     }
-    assert presets["happiness"]["soundscape"]["id"] == "joyful"
-    assert presets["fear"]["soundscape"]["name"] == "Fearful"
+    assert presets["happiness"]["soundscape"]["id"] == "happiness"
+    assert presets["fear"]["soundscape"]["name"] == "Fear"
 
 
 def test_get_emotion_classification_preset_matches_requested_shape():
@@ -42,12 +42,14 @@ def test_get_emotion_soundscape_preset_includes_defaults_and_point_controls():
     preset = getEmotionSoundscapePreset("determination")
 
     assert preset is not None
-    assert preset["soundscape"]["id"] == "determined"
+    assert preset["soundscape"]["id"] == "determination"
     assert preset["soundscape"]["defaults"]["enabledParts"] == {
         "bass": True,
         "lead": True,
         "percussion": True,
     }
+    assert preset["soundscape"]["defaults"]["controls"]["bass"]["punch"] == 4.2
+    assert preset["soundscape"]["defaults"]["controls"]["lead"]["sustain"] == 0.32
     assert preset["soundscape"]["defaults"]["controls"]["percussion"]["hatTone"] == 220
     assert preset["pointControls"]["availableSources"] == ["preset", "manual", "motion"]
     assert preset["pointControls"]["optionalControls"] == OPTIONAL_INPUT_CONTROLS
@@ -74,7 +76,7 @@ def test_resolve_active_preset_merges_live_classifier_payload():
     assert resolved is not None
     assert resolved["confidence"] == 0.67
     assert resolved["scores"] == {"anger": 0.67, "fear": 0.18}
-    assert resolved["soundscape"]["id"] == "angry"
+    assert resolved["soundscape"]["id"] == "anger"
     assert resolved["candidate_emotion"] == "fear"
     control_values = {
         control["id"]: control["value"]
@@ -86,3 +88,28 @@ def test_resolve_active_preset_merges_live_classifier_payload():
         "time": 0.88,
         "flow": 0.21,
     }
+
+
+def test_resolve_active_preset_recomputes_mapped_controls_from_live_point():
+    soundscapes = EmotionSoundscapes()
+
+    resolved = soundscapes.resolve_active_preset(
+        {
+            "emotion": "fear",
+            "confidence": 0.59,
+            "point": {
+                "weight": 0.6,
+                "ci": 0.25,
+                "time": 0.81,
+                "flow": 0.19,
+            },
+        }
+    )
+
+    assert resolved is not None
+    defaults = resolved["soundscape"]["defaults"]["controls"]
+    assert defaults["cluster"]["tremolo"] == 0.7
+    assert defaults["stabs"]["chance"] == 0.63
+    assert defaults["cluster"]["attack"] == 0.5
+    assert defaults["sub"]["attack"] == 0.125
+    assert defaults["stabs"]["attack"] == 0.048

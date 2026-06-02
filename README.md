@@ -30,7 +30,7 @@ Use a live camera and keep the graph updating in real time:
 python3 -m modules.pose.run_pose --camera 0 --graph
 ```
 
-The camera preview includes a CI overlay and an emotion readout. The exact live visuals now run only in the browser-based `EmotionalNoisePortable` fullscreen tab from `The noise lab`.
+The camera preview includes a CI overlay and an emotion readout. Echo now has a single browser audiovisual mode: the built-in `--screen` live screen.
 
 To launch a single built-in browser screen for emotion, motion, and sound:
 
@@ -40,24 +40,9 @@ python3 -m modules.pose.run_pose --camera 0 --graph --screen
 
 That starts a small local server, opens `http://127.0.0.1:8765/echo-screen`, and drives one fullscreen page with the exact WebGL visual preset renderer plus the live soundscape. The only on-screen prompt is a one-time tap-to-unlock audio hint because browser autoplay is blocked by default.
 
-To drive the exact browser-based preset renderer from `The noise lab` in a separate tab, start that app first:
+The CI overlay uses a gray reference box from the session's largest observed pose and a color live box for the current pose. Orange means the body is more contracted than the reference area, green means it is within the expected range, and cyan means it has expanded beyond that reference.
 
-```bash
-cd "/Users/test/Documents/CODING/The noise lab"
-npm run dev
-```
-
-Then run Echo with:
-
-```bash
-./.venv311/bin/python -m modules.pose.run_pose --camera 0 --graph --visual-tab
-```
-
-That opens `http://127.0.0.1:5174/echo-live` in a new browser tab and streams live classifier output to it. This is the only live visual renderer Echo uses now.
-
-The CI overlay uses a gray reference box from calibration and a color live box for the current pose. Orange means the body is more contracted than the reference area, green means it is within the expected range, and cyan means it has expanded beyond the calibration reference.
-
-At the start of a session, stand still briefly so M2 can detect stillness and collect its baseline before effort values go live.
+At the start of a session, give the detector a clear full-body pose so it can establish a stable reference box and baseline.
 
 For video files, processed output is written under `data/processed/`:
 
@@ -75,7 +60,7 @@ To override the JSON path:
 python3 -m modules.pose.run_pose --video path/to/video.mov --features-json path/to/features.json
 ```
 
-Camera sessions display live by default and do not save files unless you ask for them. To record a live session:
+Camera sessions now record by default and automatically use the next available `data/processed/camera_pose*.mp4` filename, along with matching feature JSON and session CSV files. To override the video path:
 
 ```bash
 python3 -m modules.pose.run_pose --camera 0 --graph --output-video data/processed/camera_pose.mp4

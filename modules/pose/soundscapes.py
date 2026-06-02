@@ -3,10 +3,6 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Optional
 
-EMOTION_ALIASES = {
-    "joy": "happiness",
-}
-
 EMOTION_ORDER = [
     "sadness",
     "serenity",
@@ -16,19 +12,10 @@ EMOTION_ORDER = [
     "determination",
 ]
 
-EMOTION_BY_SOUNDSCAPE_ID = {
-    "joyful": "happiness",
-    "serene": "serenity",
-    "sad": "sadness",
-    "determined": "determination",
-    "angry": "anger",
-    "fearful": "fear",
-}
-
 SOUNDSCAPE_DEFINITIONS = [
     {
-        "id": "joyful",
-        "name": "Joyful",
+        "id": "happiness",
+        "name": "Happiness",
         "emoji": "☀️",
         "description": "Bright major arpeggios with shimmering chorus and warm reverb",
         "bar": "linear-gradient(90deg, #fac775, #ef9f27)",
@@ -55,8 +42,8 @@ SOUNDSCAPE_DEFINITIONS = [
         ],
     },
     {
-        "id": "serene",
-        "name": "Serene",
+        "id": "serenity",
+        "name": "Serenity",
         "emoji": "🌊",
         "description": "Slow-breathing pads with long reverb tails and gentle detuning",
         "bar": "linear-gradient(90deg, #9fe1cb, #1d9e75)",
@@ -83,8 +70,8 @@ SOUNDSCAPE_DEFINITIONS = [
         ],
     },
     {
-        "id": "sad",
-        "name": "Sad",
+        "id": "sadness",
+        "name": "Sadness",
         "emoji": "🌧️",
         "description": "Minor key descending lines, warm tape delay, and slow vibrato",
         "bar": "linear-gradient(90deg, #b5d4f4, #378add)",
@@ -111,8 +98,8 @@ SOUNDSCAPE_DEFINITIONS = [
         ],
     },
     {
-        "id": "determined",
-        "name": "Determined",
+        "id": "determination",
+        "name": "Determination",
         "emoji": "⚡",
         "description": "Driving ostinato, stacked fifths, and percussive pulse",
         "bar": "linear-gradient(90deg, #c0dd97, #639922)",
@@ -148,8 +135,8 @@ SOUNDSCAPE_DEFINITIONS = [
         ],
     },
     {
-        "id": "angry",
-        "name": "Angry",
+        "id": "anger",
+        "name": "Anger",
         "emoji": "🔥",
         "description": "Distorted tritones, aggressive attack, and industrial noise",
         "bar": "linear-gradient(90deg, #f7c1c1, #e24b4a)",
@@ -176,8 +163,8 @@ SOUNDSCAPE_DEFINITIONS = [
         ],
     },
     {
-        "id": "fearful",
-        "name": "Fearful",
+        "id": "fear",
+        "name": "Fear",
         "emoji": "🌑",
         "description": "Dissonant clusters, unpredictable tremolo, and deep sub bass",
         "bar": "linear-gradient(90deg, #cecbf6, #534ab7)",
@@ -280,6 +267,35 @@ OPTIONAL_INPUT_CONTROLS = [
     },
 ]
 
+POINT_CONTROL_MAPPINGS = {
+    "happiness": (
+        ("pad", "level", "weight"),
+        ("lead", "shimmer", "inverse_ci"),
+    ),
+    "serenity": (
+        ("drone", "depth", "weight"),
+        ("*", "attack", "inverse_ci"),
+    ),
+    "sadness": (
+        ("melody", "wobble", "ci"),
+        ("pad", "attack", "weight"),
+    ),
+    "determination": (
+        ("bass", "punch", "weight"),
+        ("lead", "sustain", "inverse_ci"),
+    ),
+    "anger": (
+        ("noise", "decay", "weight"),
+        ("noise", "level", "weight"),
+        ("riff", "bite", "inverse_ci"),
+    ),
+    "fear": (
+        ("cluster", "tremolo", "inverse_ci"),
+        ("stabs", "chance", "weight"),
+        ("*", "attack", "weight"),
+    ),
+}
+
 
 def _clone_value(value):
     if isinstance(value, list):
@@ -301,7 +317,94 @@ def _create_winner_scores(winner: str) -> dict[str, float]:
     }
 
 
-def _create_soundscape_defaults(soundscape: Mapping[str, object]) -> dict[str, object]:
+def _clamp_unit(value: object, default: float = 0.5) -> float:
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, numeric))
+
+
+def _step_precision(step: float) -> int:
+    text = f"{step:.10f}".rstrip("0").rstrip(".")
+    if "." not in text:
+        return 0
+    return len(text.split(".", maxsplit=1)[1])
+
+
+def _scale_control_value(control: Mapping[str, object], amount: float) -> float:
+    default = float(control.get("default", 0.0))
+    minimum = float(control.get("min", default))
+    maximum = float(control.get("max", default))
+    low = min(minimum, maximum)
+    high = max(minimum, maximum)
+    value = minimum + (maximum - minimum) * _clamp_unit(amount)
+
+    step = control.get("step")
+    if isinstance(step, (int, float)) and float(step) > 0.0:
+        step = float(step)
+        value = minimum + round((value - minimum) / step) * step
+        value = round(value, _step_precision(step))
+
+    return max(low, min(high, value))
+
+
+def _point_axis_value(point: Mapping[str, object], axis: str) -> float:
+    if axis == "weight":
+        return _clamp_unit(point.get("weight", 0.5))
+    if axis == "ci":
+        return _clamp_unit(point.get("ci", 0.5))
+    if axis == "inverse_ci":
+        return 1.0 - _clamp_unit(point.get("ci", 0.5))
+    raise ValueError(f"Unsupported point axis: {axis}")
+
+
+def _apply_point_control_mappings(
+    soundscape: Mapping[str, object],
+    *,
+    emotion: Optional[str],
+    point: Optional[Mapping[str, object]],
+    controls: dict[str, dict[str, object]],
+) -> None:
+    if emotion is None or point is None:
+        return
+
+    rules = POINT_CONTROL_MAPPINGS.get(str(emotion), ())
+    if not rules:
+        return
+
+    parts = soundscape.get("parts", ())
+    if not isinstance(parts, list):
+        return
+
+    for rule_part_id, rule_control_id, axis in rules:
+        for part in parts:
+            if not isinstance(part, Mapping):
+                continue
+            part_id = str(part.get("id", ""))
+            if not part_id or rule_part_id not in ("*", part_id):
+                continue
+            part_controls = part.get("controls", ())
+            if not isinstance(part_controls, list):
+                continue
+            for control in part_controls:
+                if not isinstance(control, Mapping):
+                    continue
+                control_id = str(control.get("id", ""))
+                if control_id != rule_control_id:
+                    continue
+                controls.setdefault(part_id, {})[control_id] = _scale_control_value(
+                    control,
+                    _point_axis_value(point, axis),
+                )
+
+
+def _create_soundscape_defaults(
+    soundscape: Mapping[str, object],
+    *,
+    emotion: Optional[str] = None,
+    point: Optional[Mapping[str, object]] = None,
+) -> dict[str, object]:
     parts = soundscape.get("parts", ())
     if not isinstance(parts, list):
         return {"enabledParts": {}, "controls": {}}
@@ -324,6 +427,13 @@ def _create_soundscape_defaults(soundscape: Mapping[str, object]) -> dict[str, o
             }
         else:
             controls[part_id] = {}
+
+    _apply_point_control_mappings(
+        soundscape,
+        emotion=emotion,
+        point=point,
+        controls=controls,
+    )
 
     return {
         "enabledParts": enabled_parts,
@@ -359,7 +469,7 @@ EMOTION_CLASSIFICATION_PRESETS = {
 
 EMOTION_SOUNDSCAPE_PRESETS = {}
 for soundscape in SOUNDSCAPE_DEFINITIONS:
-    emotion = EMOTION_BY_SOUNDSCAPE_ID[str(soundscape["id"])]
+    emotion = str(soundscape["id"])
     classification_preset = EMOTION_CLASSIFICATION_PRESETS[emotion]
     point = classification_preset["point"]
     EMOTION_SOUNDSCAPE_PRESETS[emotion] = {
@@ -374,7 +484,11 @@ for soundscape in SOUNDSCAPE_DEFINITIONS:
                 "dot": soundscape["dot"],
             },
             "parts": _clone_value(soundscape["parts"]),
-            "defaults": _create_soundscape_defaults(soundscape),
+            "defaults": _create_soundscape_defaults(
+                soundscape,
+                emotion=emotion,
+                point=point,
+            ),
         },
         "pointControls": build_point_control_state(point),
     }
@@ -420,7 +534,7 @@ class EmotionSoundscapes:
         raw_emotion = emotion_result.get("emotion")
         if raw_emotion is None:
             return None
-        emotion = EMOTION_ALIASES.get(str(raw_emotion), str(raw_emotion))
+        emotion = str(raw_emotion).strip().lower()
         return emotion if emotion in self._presets else None
 
     def active_preset(
@@ -454,6 +568,13 @@ class EmotionSoundscapes:
         if not isinstance(point, Mapping):
             point = {}
             resolved["point"] = {}
+        soundscape = resolved.get("soundscape")
+        if isinstance(soundscape, Mapping):
+            soundscape["defaults"] = _create_soundscape_defaults(
+                soundscape,
+                emotion=emotion,
+                point=point,
+            )
         resolved["pointControls"] = build_point_control_state(point)
         return resolved
 

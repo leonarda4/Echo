@@ -12,11 +12,8 @@ import argparse
 import csv
 import json
 import time
-import urllib.request
-import webbrowser
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -29,7 +26,6 @@ from modules.features import (
     RAW_SIGNAL_KEYS,
     EmotionClassifier,
     LMAExtractor,
-    classify_emotion_soft,
 )
 from modules.pose.live_screen import (
     LIVE_SCREEN_DEFAULT_HOST,
@@ -60,10 +56,6 @@ GRAPH_COLUMNS = 2
 DEFAULT_VIDEO_PATH = Path("data/joy3.mov")
 CAMERA_WARMUP_SECONDS = 2.5
 CAMERA_WARMUP_INTERVAL_SECONDS = 0.05
-LIVE_VISUAL_TAB_URL = "http://127.0.0.1:5174/echo-live"
-LIVE_VISUAL_STATE_URL = "http://127.0.0.1:5174/api/echo-live-state"
-LIVE_VISUAL_PUBLISH_INTERVAL_MS = 100
-LIVE_VISUAL_REQUEST_TIMEOUT_SECONDS = 0.15
 EMOTION_BOX_BG = (18, 18, 22)
 EMOTION_BOX_BORDER = (70, 70, 80)
 EMOTION_TEXT = (235, 235, 235)
@@ -119,145 +111,14 @@ class InputSource:
     is_live: bool
 
 
-@dataclass
-class _LiveVisualPublisher:
-    state_url: str
-    tab_url: Optional[str] = None
-    open_tab: bool = False
-    publish_interval_ms: int = LIVE_VISUAL_PUBLISH_INTERVAL_MS
-    _browser_opened: bool = False
-    _warned: bool = False
-    _last_publish_ms: int = -1
-    _last_emotion: Optional[str] = None
-    _last_status: Optional[str] = None
-    _last_calibrated: Optional[bool] = None
-
-    def maybe_open_tab(self) -> None:
-        if self._browser_opened or not self.open_tab or not self.tab_url:
-            return
-        self._browser_opened = True
-        try:
-            webbrowser.open_new_tab(self.tab_url)
-        except Exception as exc:
-            if not self._warned:
-                self._warned = True
-                print(f"Warning: failed to open visual tab {self.tab_url}: {exc}")
-
-    def _post_payload(self, payload: dict[str, object]) -> None:
-        request = urllib.request.Request(
-            self.state_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(
-            request,
-            timeout=LIVE_VISUAL_REQUEST_TIMEOUT_SECONDS,
-        ) as response:
-            response.read(1)
-
-    def publish(
-        self,
-        timestamp_ms: int,
-        emotion: Optional[Mapping[str, object]],
-        effort: Optional[Mapping[str, float]],
-        extractor: LMAExtractor,
-        soundscape: Optional[Mapping[str, object]] = None,
-    ) -> None:
-        emotion_label = None
-        if emotion is not None and emotion.get("emotion") is not None:
-            emotion_label = str(emotion["emotion"])
-        status = extractor.get_status()
-        calibrated = extractor.is_calibrated()
-
-        if (
-            self._last_publish_ms >= 0
-            and timestamp_ms - self._last_publish_ms < self.publish_interval_ms
-            and emotion_label == self._last_emotion
-            and status == self._last_status
-            and calibrated == self._last_calibrated
-        ):
-            return
-
-        payload: dict[str, object] = {
-            "updatedAt": datetime.now().astimezone().isoformat(),
-            "status": status,
-            "calibrated": calibrated,
-            "classification": dict(emotion) if emotion is not None else None,
-        }
-        if effort is not None:
-            payload["effort"] = dict(effort)
-        if soundscape is not None:
-            payload["soundscape"] = dict(soundscape)
-
-        try:
-            self._post_payload(payload)
-            self._last_publish_ms = timestamp_ms
-            self._last_emotion = emotion_label
-            self._last_status = status
-            self._last_calibrated = calibrated
-        except Exception as exc:
-            if not self._warned:
-                self._warned = True
-                print(
-                    "Warning: failed to publish live visual state to "
-                    f"{self.state_url}: {exc}"
-                )
-
-    def close(self) -> None:
-        try:
-            self._post_payload(
-                {
-                    "updatedAt": datetime.now().astimezone().isoformat(),
-                    "status": "stopped",
-                    "calibrated": False,
-                    "classification": None,
-                }
-            )
-        except Exception:
-            pass
-
-
-def _has_legacy_solutions() -> bool:
-    return hasattr(mp, "solutions") and hasattr(mp.solutions, "pose")
-
-
-def extract_landmarks_legacy(results) -> list[Landmark]:
-    if results is None or results.pose_landmarks is None:
-        return []
-    return [
-        Landmark(lm.x, lm.y, lm.z, lm.visibility)
-        for lm in results.pose_landmarks.landmark
-    ]
-
-
-def extract_landmarks_tasks(results) -> list[Landmark]:
+def extract_landmarks(results) -> list[Landmark]:
     if results is None or not results.pose_landmarks:
         return []
     first = results.pose_landmarks[0]
     return [Landmark(lm.x, lm.y, lm.z, lm.visibility) for lm in first]
 
 
-def draw_overlay_legacy(frame_bgr, results, draw_landmarks: bool = True):
-    if not draw_landmarks or results is None:
-        return frame_bgr
-
-    mp_drawing = mp.solutions.drawing_utils
-    mp_pose = mp.solutions.pose
-
-    annotated = frame_bgr.copy()
-    if results.pose_landmarks:
-        mp_drawing.draw_landmarks(
-            annotated,
-            results.pose_landmarks,
-            mp_pose.POSE_CONNECTIONS,
-            mp_drawing.DrawingSpec(color=(0, 255, 0), thickness=2, circle_radius=2),
-            mp_drawing.DrawingSpec(color=(0, 128, 255), thickness=2, circle_radius=2),
-        )
-    return annotated
-
-
-def draw_overlay_tasks(frame_bgr, results, draw_landmarks: bool = True):
+def draw_overlay(frame_bgr, results, draw_landmarks: bool = True):
     if not draw_landmarks or results is None:
         return frame_bgr
 
@@ -300,6 +161,20 @@ def _ensure_pose_model(model_path: Path) -> Path:
     return model_path
 
 
+def _create_pose_landmarker():
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision
+
+    model_path = _ensure_pose_model(Path("modules/pose/models/pose_landmarker_lite.task"))
+    base_options = mp_python.BaseOptions(model_asset_path=str(model_path))
+    options = vision.PoseLandmarkerOptions(
+        base_options=base_options,
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+    )
+    return vision.PoseLandmarker.create_from_options(options)
+
+
 def _default_output_path(video_path: Path) -> Path:
     out_dir = Path("data/processed")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -316,6 +191,30 @@ def _default_session_csv_path(video_path: Path) -> Path:
     out_dir = Path("data/processed")
     out_dir.mkdir(parents=True, exist_ok=True)
     return out_dir / f"{video_path.stem}_session.csv"
+
+
+def _default_live_output_path(
+    output_dir: Optional[Path] = None,
+    stem: str = "camera_pose",
+) -> Path:
+    out_dir = output_dir or Path("data/processed")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    pattern = f"{stem}*.mp4"
+    highest_index = -1
+    for candidate in out_dir.glob(pattern):
+        if not candidate.is_file():
+            continue
+        suffix = candidate.stem.removeprefix(stem)
+        if suffix == "":
+            highest_index = max(highest_index, 0)
+            continue
+        if suffix.isdigit():
+            highest_index = max(highest_index, int(suffix))
+
+    next_index = highest_index + 1
+    filename = f"{stem}.mp4" if next_index == 0 else f"{stem}{next_index}.mp4"
+    return out_dir / filename
 
 
 def _resolve_input_source(video_path: Optional[Path], camera_index: Optional[int]) -> InputSource:
@@ -343,6 +242,7 @@ def _resolve_output_paths(
     session_csv_output_path: Optional[Path],
 ) -> tuple[Optional[Path], Optional[Path], Optional[Path]]:
     if source.is_live:
+        output_path = output_path or _default_live_output_path()
         if output_path is not None and features_output_path is None:
             features_output_path = output_path.with_name(f"{output_path.stem}_features.json")
         if output_path is not None and session_csv_output_path is None:
@@ -469,19 +369,13 @@ def _series_bounds(values: list[float]) -> tuple[float, float]:
 
 def _classify_emotion(
     effort: Optional[Mapping[str, float]],
-    classifier: Optional[EmotionClassifier] = None,
+    classifier: EmotionClassifier,
 ) -> Optional[dict[str, object]]:
     if effort is None:
         return None
     if "weight" not in effort or "ci" not in effort:
         return None
-    if classifier is not None:
-        return classifier.update(effort)
-    return classify_emotion_soft(
-        weight=float(effort["weight"]),
-        ci=float(effort["ci"]),
-        all_four=effort,
-    )
+    return classifier.update(effort)
 
 
 def _ranked_emotion_scores(
@@ -525,11 +419,7 @@ def _draw_ci_bbox_overlay(
     effort: Optional[Mapping[str, float]],
     extractor: LMAExtractor,
 ) -> np.ndarray:
-    get_ci_state = getattr(extractor, "get_ci_overlay_state", None)
-    if not callable(get_ci_state):
-        return frame_bgr
-
-    ci_state = get_ci_state()
+    ci_state = extractor.get_ci_overlay_state()
     if not isinstance(ci_state, Mapping):
         return frame_bgr
 
@@ -859,7 +749,6 @@ def _write_features_json(
     fps: Optional[float],
     width: int,
     height: int,
-    calibration_frames: int,
     soundscape_presets: Mapping[str, object],
     frames: list[dict[str, object]],
 ) -> None:
@@ -874,7 +763,6 @@ def _write_features_json(
             "width": width,
             "height": height,
         },
-        "calibration_frames": calibration_frames,
         "soundscape_presets": dict(soundscape_presets),
         "frames": frames,
     }
@@ -1110,9 +998,6 @@ def run(
     session_csv_output_path: Optional[Path] = None,
     show_graph: bool = False,
     display: bool = True,
-    live_visual_tab_url: Optional[str] = None,
-    live_visual_state_url: Optional[str] = None,
-    open_live_visual_tab: bool = False,
     open_live_screen: bool = False,
     live_screen_host: str = LIVE_SCREEN_DEFAULT_HOST,
     live_screen_port: int = LIVE_SCREEN_DEFAULT_PORT,
@@ -1163,15 +1048,6 @@ def run(
     extractor = LMAExtractor(frame_width=width, frame_height=height)
     emotion_classifier = EmotionClassifier()
     soundscapes = EmotionSoundscapes()
-    live_visual_publisher = (
-        _LiveVisualPublisher(
-            state_url=live_visual_state_url,
-            tab_url=live_visual_tab_url,
-            open_tab=open_live_visual_tab,
-        )
-        if live_visual_state_url is not None
-        else None
-    )
     live_screen_server = (
         LiveScreenServer(
             host=live_screen_host,
@@ -1188,203 +1064,87 @@ def run(
     last_timestamp_ms = -1
 
     try:
-        if live_visual_publisher is not None:
-            live_visual_publisher.maybe_open_tab()
         if live_screen_server is not None:
             live_screen_server.start()
             print(f"Live screen: {live_screen_server.page_url}")
-        if _has_legacy_solutions():
-            mp_pose = mp.solutions.pose
-            frame_idx = 0
-            frame_bgr = first_frame_bgr
+        frame_idx = 0
+        frame_bgr = first_frame_bgr
+        with _create_pose_landmarker() as landmarker:
+            while True:
+                frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
+                timestamp_ms = _next_timestamp_ms(
+                    frame_idx,
+                    effective_fps,
+                    source,
+                    started_at,
+                    last_timestamp_ms,
+                )
+                last_timestamp_ms = timestamp_ms
+                results = landmarker.detect_for_video(mp_image, timestamp_ms)
 
-            with mp_pose.Pose(
-                static_image_mode=False,
-                model_complexity=1,
-                enable_segmentation=False,
-                min_detection_confidence=0.5,
-                min_tracking_confidence=0.5,
-            ) as pose:
-                while True:
-                    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                    results = pose.process(frame_rgb)
-                    timestamp_ms = _next_timestamp_ms(
-                        frame_idx,
-                        effective_fps,
-                        source,
-                        started_at,
-                        last_timestamp_ms,
-                    )
-                    last_timestamp_ms = timestamp_ms
-
-                    landmarks = extract_landmarks_legacy(results)
-                    effort = extractor.update(landmarks, frame_idx)
-                    emotion = _classify_emotion(effort, classifier=emotion_classifier)
-                    soundscape = soundscapes.resolve_active_preset(emotion)
-                    if session_csv_writer is not None:
-                        session_csv_writer.writerow(
-                            _build_session_csv_row(
-                                frame_idx,
-                                timestamp_ms,
-                                landmarks,
-                                effort,
-                                emotion,
-                                extractor,
-                                soundscape=soundscape,
-                            )
-                        )
-                    if live_visual_publisher is not None:
-                        live_visual_publisher.publish(
+                landmarks = extract_landmarks(results)
+                effort = extractor.update(landmarks, frame_idx)
+                emotion = _classify_emotion(effort, emotion_classifier)
+                soundscape = soundscapes.resolve_active_preset(emotion)
+                if session_csv_writer is not None:
+                    session_csv_writer.writerow(
+                        _build_session_csv_row(
+                            frame_idx,
                             timestamp_ms,
-                            emotion,
+                            landmarks,
                             effort,
+                            emotion,
                             extractor,
                             soundscape=soundscape,
                         )
-                    _publish_live_screen_state(
-                        live_screen_server,
-                        timestamp_ms,
-                        emotion,
-                        effort,
-                        soundscape,
-                        extractor,
                     )
-                    if feature_frames is not None:
-                        feature_frames.append(
-                            _build_feature_record(
-                                frame_idx,
-                                timestamp_ms,
-                                landmarks,
-                                effort,
-                                emotion,
-                                extractor,
-                                soundscape=soundscape,
-                            )
-                        )
-                    _append_graph_history(graph_history, timestamp_ms, effort)
-
-                    annotated = draw_overlay_legacy(frame_bgr, results, draw_landmarks=draw_landmarks)
-                    output_frame = _compose_output_frame(
-                        annotated,
-                        show_graph,
-                        graph_width,
-                        timestamp_ms,
-                        frame_idx,
-                        effort,
-                        emotion,
-                        graph_history,
-                        extractor,
-                    )
-                    if writer is not None:
-                        writer.write(output_frame)
-                    if display:
-                        cv2.imshow("MediaPipe Pose - Module 1", output_frame)
-                        key = cv2.waitKey(wait_ms) & 0xFF
-                        if key in (27, ord("q")):
-                            break
-
-                    frame_idx += 1
-                    ok, frame_bgr = cap.read()
-                    if not ok:
-                        break
-        else:
-            from mediapipe.tasks import python as mp_python
-            from mediapipe.tasks.python import vision
-
-            model_path = _ensure_pose_model(Path("modules/pose/models/pose_landmarker_lite.task"))
-            base_options = mp_python.BaseOptions(model_asset_path=str(model_path))
-            options = vision.PoseLandmarkerOptions(
-                base_options=base_options,
-                running_mode=vision.RunningMode.VIDEO,
-                num_poses=1,
-            )
-
-            with vision.PoseLandmarker.create_from_options(options) as landmarker:
-                frame_idx = 0
-                frame_bgr = first_frame_bgr
-                while True:
-                    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-                    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
-                    timestamp_ms = _next_timestamp_ms(
-                        frame_idx,
-                        effective_fps,
-                        source,
-                        started_at,
-                        last_timestamp_ms,
-                    )
-                    last_timestamp_ms = timestamp_ms
-                    results = landmarker.detect_for_video(mp_image, timestamp_ms)
-
-                    landmarks = extract_landmarks_tasks(results)
-                    effort = extractor.update(landmarks, frame_idx)
-                    emotion = _classify_emotion(effort, classifier=emotion_classifier)
-                    soundscape = soundscapes.resolve_active_preset(emotion)
-                    if session_csv_writer is not None:
-                        session_csv_writer.writerow(
-                            _build_session_csv_row(
-                                frame_idx,
-                                timestamp_ms,
-                                landmarks,
-                                effort,
-                                emotion,
-                                extractor,
-                                soundscape=soundscape,
-                            )
-                        )
-                    if live_visual_publisher is not None:
-                        live_visual_publisher.publish(
+                _publish_live_screen_state(
+                    live_screen_server,
+                    timestamp_ms,
+                    emotion,
+                    effort,
+                    soundscape,
+                    extractor,
+                )
+                if feature_frames is not None:
+                    feature_frames.append(
+                        _build_feature_record(
+                            frame_idx,
                             timestamp_ms,
-                            emotion,
+                            landmarks,
                             effort,
+                            emotion,
                             extractor,
                             soundscape=soundscape,
                         )
-                    _publish_live_screen_state(
-                        live_screen_server,
-                        timestamp_ms,
-                        emotion,
-                        effort,
-                        soundscape,
-                        extractor,
                     )
-                    if feature_frames is not None:
-                        feature_frames.append(
-                            _build_feature_record(
-                                frame_idx,
-                                timestamp_ms,
-                                landmarks,
-                                effort,
-                                emotion,
-                                extractor,
-                                soundscape=soundscape,
-                            )
-                        )
-                    _append_graph_history(graph_history, timestamp_ms, effort)
+                _append_graph_history(graph_history, timestamp_ms, effort)
 
-                    annotated = draw_overlay_tasks(frame_bgr, results, draw_landmarks=draw_landmarks)
-                    output_frame = _compose_output_frame(
-                        annotated,
-                        show_graph,
-                        graph_width,
-                        timestamp_ms,
-                        frame_idx,
-                        effort,
-                        emotion,
-                        graph_history,
-                        extractor,
-                    )
-                    if writer is not None:
-                        writer.write(output_frame)
-                    if display:
-                        cv2.imshow("MediaPipe Pose - Module 1", output_frame)
-                        key = cv2.waitKey(wait_ms) & 0xFF
-                        if key in (27, ord("q")):
-                            break
-
-                    frame_idx += 1
-                    ok, frame_bgr = cap.read()
-                    if not ok:
+                annotated = draw_overlay(frame_bgr, results, draw_landmarks=draw_landmarks)
+                output_frame = _compose_output_frame(
+                    annotated,
+                    show_graph,
+                    graph_width,
+                    timestamp_ms,
+                    frame_idx,
+                    effort,
+                    emotion,
+                    graph_history,
+                    extractor,
+                )
+                if writer is not None:
+                    writer.write(output_frame)
+                if display:
+                    cv2.imshow("MediaPipe Pose - Module 1", output_frame)
+                    key = cv2.waitKey(wait_ms) & 0xFF
+                    if key in (27, ord("q")):
                         break
+
+                frame_idx += 1
+                ok, frame_bgr = cap.read()
+                if not ok:
+                    break
     except KeyboardInterrupt:
         interrupted = True
     finally:
@@ -1393,8 +1153,6 @@ def run(
             writer.release()
         if session_csv_file is not None:
             session_csv_file.close()
-        if live_visual_publisher is not None:
-            live_visual_publisher.close()
         if live_screen_server is not None:
             live_screen_server.close()
         if features_path is not None and feature_frames is not None:
@@ -1405,7 +1163,6 @@ def run(
                 fps if fps and fps > 0 else None,
                 width,
                 height,
-                extractor.calibration_frames,
                 soundscapes.available_presets(),
                 feature_frames,
             )
@@ -1450,7 +1207,11 @@ def parse_args() -> argparse.Namespace:
         "--output-video",
         type=Path,
         default=None,
-        help="Optional output video path. Video files save by default; camera input only records when this is set.",
+        help=(
+            "Optional output video path. Video files save by default; "
+            "camera input now auto-records to the next available "
+            "data/processed/camera_pose*.mp4 path when this is omitted."
+        ),
     )
     parser.add_argument(
         "--features-json",
@@ -1471,32 +1232,6 @@ def parse_args() -> argparse.Namespace:
         "--graph",
         action="store_true",
         help="Show a live graph panel for effort values and include it in the output video",
-    )
-    parser.add_argument(
-        "--visual-tab",
-        action="store_true",
-        help=(
-            "Open the exact noise-lab fullscreen visualizer in a new browser tab "
-            f"and stream classifier output to it via {LIVE_VISUAL_STATE_URL}."
-        ),
-    )
-    parser.add_argument(
-        "--visual-tab-url",
-        type=str,
-        default=None,
-        help=(
-            "Override the browser URL used by --visual-tab. "
-            f"Default: {LIVE_VISUAL_TAB_URL}"
-        ),
-    )
-    parser.add_argument(
-        "--visual-state-url",
-        type=str,
-        default=None,
-        help=(
-            "Override the POST endpoint that receives live classifier state. "
-            f"Default when visual tab streaming is enabled: {LIVE_VISUAL_STATE_URL}"
-        ),
     )
     parser.add_argument(
         "--screen",
@@ -1524,27 +1259,11 @@ def parse_args() -> argparse.Namespace:
             f"Default: {LIVE_SCREEN_DEFAULT_PORT}"
         ),
     )
-    args = parser.parse_args()
-    if args.screen and (
-        args.visual_tab
-        or args.visual_tab_url is not None
-        or args.visual_state_url is not None
-    ):
-        parser.error("--screen cannot be combined with --visual-tab or visual tab URL overrides.")
-    return args
+    return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    open_live_visual_tab = args.visual_tab or args.visual_tab_url is not None
-    live_visual_tab_url = (
-        args.visual_tab_url
-        or (LIVE_VISUAL_TAB_URL if open_live_visual_tab else None)
-    )
-    live_visual_state_url = (
-        args.visual_state_url
-        or (LIVE_VISUAL_STATE_URL if open_live_visual_tab else None)
-    )
     run(
         video_path=args.video or (None if args.camera is not None else DEFAULT_VIDEO_PATH),
         camera_index=args.camera,
@@ -1553,9 +1272,6 @@ def main() -> None:
         features_output_path=args.features_json,
         session_csv_output_path=args.session_csv,
         show_graph=args.graph,
-        live_visual_tab_url=live_visual_tab_url,
-        live_visual_state_url=live_visual_state_url,
-        open_live_visual_tab=open_live_visual_tab,
         open_live_screen=args.screen,
         live_screen_host=args.screen_host,
         live_screen_port=args.screen_port,

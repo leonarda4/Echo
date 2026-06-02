@@ -5,6 +5,10 @@ import numpy as np
 from modules.features.extractor import LMAExtractor, RAW_SIGNAL_KEYS
 
 
+def _make_extractor():
+    return LMAExtractor(frame_width=640, frame_height=480)
+
+
 def _make_landmarks(xs, ys, vis=1.0):
     return [(float(x), float(y), 0.0, float(vis)) for x, y in zip(xs, ys)]
 
@@ -55,7 +59,7 @@ def _warm_extractor(ex, frames, start_frame=0):
 
 
 def test_extractor_waits_for_valid_pose_before_output():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=2)
+    ex = _make_extractor()
 
     assert ex.update(_invalid_frame(), 0) is None
     assert ex.get_status() == "waiting for pose"
@@ -69,7 +73,7 @@ def test_extractor_waits_for_valid_pose_before_output():
 
 
 def test_output_contains_all_signal_keys():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=1)
+    ex = _make_extractor()
 
     out = ex.update(_stationary_frame(), 0)
 
@@ -78,7 +82,7 @@ def test_output_contains_all_signal_keys():
 
 
 def test_qom_increases_when_body_moves():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=3)
+    ex = _make_extractor()
 
     next_frame = _warm_extractor(ex, [_stationary_frame() for _ in range(3)])
     still = [
@@ -95,8 +99,8 @@ def test_qom_increases_when_body_moves():
 
 
 def test_weight_is_stable_after_high_energy_history():
-    baseline = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=5)
-    bursty = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=5)
+    baseline = _make_extractor()
+    bursty = _make_extractor()
 
     calib_frame = _pose_frame(scale=1.0, center_x=0.5, center_y=0.5)
     next_frame = _warm_extractor(baseline, [calib_frame] * 5)
@@ -131,8 +135,8 @@ def test_weight_is_stable_after_high_energy_history():
 
 
 def test_jittery_flow_lower_than_smooth():
-    smooth_ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=5)
-    jitter_ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=5)
+    smooth_ex = _make_extractor()
+    jitter_ex = _make_extractor()
 
     smooth_warmup = [_pose_frame(center_x=0.5 + 0.002 * frame_index) for frame_index in range(5)]
     _warm_extractor(smooth_ex, smooth_warmup)
@@ -156,7 +160,7 @@ def test_jittery_flow_lower_than_smooth():
 
 
 def test_new_raw_signals_are_available():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=1)
+    ex = _make_extractor()
 
     out = ex.update(_stationary_frame(), 0)
 
@@ -166,7 +170,7 @@ def test_new_raw_signals_are_available():
 
 
 def test_running_baseline_stats_are_available_after_live_updates():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=2)
+    ex = _make_extractor()
 
     _warm_extractor(ex, [_stationary_frame(), _pose_frame(center_x=0.52)])
     stats = ex.get_calibration_stats()
@@ -187,7 +191,7 @@ def test_running_baseline_stats_are_available_after_live_updates():
 
 
 def test_ci_overlay_state_tracks_live_box_against_reference():
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=3)
+    ex = _make_extractor()
 
     _warm_extractor(ex, [_pose_frame(scale=1.0) for _ in range(3)])
 
@@ -214,8 +218,33 @@ def test_ci_overlay_state_tracks_live_box_against_reference():
     assert larger_out["ci"] == 0.0
 
 
+def test_ci_reference_area_stays_fixed_for_smaller_pose_history():
+    ex = _make_extractor()
+
+    _warm_extractor(ex, [_pose_frame(scale=1.0) for _ in range(3)])
+
+    first_small = ex.update(_pose_frame(scale=0.4), 3)
+    first_state = ex.get_ci_overlay_state()
+
+    latest_small = first_small
+    for frame_index in range(4, 10):
+        latest_small = ex.update(_pose_frame(scale=0.4), frame_index)
+
+    latest_state = ex.get_ci_overlay_state()
+
+    assert first_small is not None
+    assert latest_small is not None
+    assert first_state is not None
+    assert latest_state is not None
+    assert np.isclose(latest_state["reference_area"], first_state["reference_area"])
+    assert first_state["area_ratio"] < 1.0
+    assert latest_state["area_ratio"] < 1.0
+    assert first_small["ci"] > 0.0
+    assert latest_small["ci"] > 0.0
+
+
 def test_csv_logging_writes_all_signal_columns(tmp_path):
-    ex = LMAExtractor(frame_width=640, frame_height=480, calibration_frames=1)
+    ex = _make_extractor()
     csv_path = tmp_path / "effort.csv"
     ex.open_csv_log(str(csv_path))
 

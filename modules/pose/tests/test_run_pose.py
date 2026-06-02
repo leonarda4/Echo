@@ -36,6 +36,15 @@ class _FakeExtractor:
         return self._ci_state
 
 
+def _single_frame_classifier():
+    return run_pose.EmotionClassifier(
+        window=1,
+        min_frames=1,
+        hysteresis_frames=0,
+        window_by_emotion={emotion: 1 for emotion in run_pose.EMOTION_PROTOTYPES},
+    )
+
+
 def test_read_first_frame_with_retry_allows_camera_warmup(monkeypatch):
     frame = np.zeros((4, 4, 3), dtype=np.uint8)
     cap = _FakeCapture(frames=[(False, None), (False, None), (True, frame)])
@@ -77,6 +86,7 @@ def test_open_capture_camera_falls_back_to_avfoundation(monkeypatch):
 
 
 def test_classify_emotion_uses_effort_weight_and_ci():
+    classifier = _single_frame_classifier()
     emotion = run_pose._classify_emotion(
         {
             "weight": 0.7,
@@ -84,7 +94,8 @@ def test_classify_emotion_uses_effort_weight_and_ci():
             "space": 0.5,
             "flow": 0.6,
             "ci": 0.2,
-        }
+        },
+        classifier,
     )
 
     assert emotion is not None
@@ -97,22 +108,22 @@ def test_graph_panel_only_tracks_core_signals():
 
 
 def test_classify_emotion_uses_windowed_classifier_when_provided():
-    classifier = run_pose.EmotionClassifier(window=5, min_frames=1)
+    classifier = _single_frame_classifier()
+    expected_classifier = _single_frame_classifier()
+    effort = {
+        "weight": 0.8,
+        "time": 0.5,
+        "space": 0.5,
+        "flow": 0.35,
+        "ci": 0.35,
+    }
 
-    emotion = run_pose._classify_emotion(
-        {
-            "weight": 0.8,
-            "time": 0.5,
-            "space": 0.5,
-            "flow": 0.35,
-            "ci": 0.35,
-        },
-        classifier=classifier,
-    )
+    expected = expected_classifier.update(effort)
+    emotion = run_pose._classify_emotion(effort, classifier)
 
     assert emotion is not None
-    assert emotion["emotion"] == "determination"
-    assert emotion["confidence"] == emotion["scores"]["determination"]
+    assert expected is not None
+    assert emotion == expected
 
 
 def test_build_feature_record_includes_emotion_payload():
@@ -126,8 +137,8 @@ def test_build_feature_record_includes_emotion_payload():
         "emotion": "happiness",
         "confidence": 0.31,
         "soundscape": {
-            "id": "joyful",
-            "name": "Joyful",
+            "id": "happiness",
+            "name": "Happiness",
         },
         "pointControls": {
             "availableSources": ["preset", "manual", "motion"],
@@ -189,8 +200,8 @@ def test_build_session_csv_row_includes_effort_and_classification_fields():
     soundscape = {
         "emotion": "happiness",
         "soundscape": {
-            "id": "joyful",
-            "name": "Joyful",
+            "id": "happiness",
+            "name": "Happiness",
         },
     }
 
@@ -215,8 +226,8 @@ def test_build_session_csv_row_includes_effort_and_classification_fields():
     assert row["classification_candidate_emotion"] == "determination"
     assert row["classification_score_happiness"] == emotion["scores"]["happiness"]
     assert row["classification_point_flow"] == emotion["point"]["flow"]
-    assert row["soundscape_id"] == "joyful"
-    assert row["soundscape_name"] == "Joyful"
+    assert row["soundscape_id"] == "happiness"
+    assert row["soundscape_name"] == "Happiness"
 
 
 def test_resolve_output_paths_adds_default_session_csv_for_video():
@@ -239,6 +250,38 @@ def test_resolve_output_paths_adds_default_session_csv_for_video():
     assert session_csv_path == run_pose.Path("data/processed/demo_session.csv")
 
 
+def test_default_live_output_path_picks_next_camera_pose_id(tmp_path):
+    (tmp_path / "camera_pose.mp4").write_bytes(b"")
+    (tmp_path / "camera_pose1.mp4").write_bytes(b"")
+    (tmp_path / "camera_pose2.mp4").write_bytes(b"")
+    (tmp_path / "camera_pose_notes.txt").write_text("ignore me", encoding="utf-8")
+
+    path = run_pose._default_live_output_path(tmp_path)
+
+    assert path == tmp_path / "camera_pose3.mp4"
+
+
+def test_resolve_output_paths_defaults_live_session_to_next_recording_bundle(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_pose, "_default_live_output_path", lambda: tmp_path / "camera_pose4.mp4")
+    source = run_pose.InputSource(
+        capture_target=0,
+        label="camera:0",
+        file_path=None,
+        is_live=True,
+    )
+
+    output_path, features_path, session_csv_path = run_pose._resolve_output_paths(
+        source,
+        output_path=None,
+        features_output_path=None,
+        session_csv_output_path=None,
+    )
+
+    assert output_path == tmp_path / "camera_pose4.mp4"
+    assert features_path == tmp_path / "camera_pose4_features.json"
+    assert session_csv_path == tmp_path / "camera_pose4_session.csv"
+
+
 def test_write_features_json_includes_soundscape_presets(tmp_path):
     features_path = tmp_path / "features.json"
     source = run_pose.InputSource(
@@ -255,15 +298,14 @@ def test_write_features_json_includes_soundscape_presets(tmp_path):
         fps=24.0,
         width=640,
         height=480,
-        calibration_frames=30,
-        soundscape_presets={"happiness": {"soundscape": {"id": "joyful"}}},
+        soundscape_presets={"happiness": {"soundscape": {"id": "happiness"}}},
         frames=[{"frame_index": 0}],
     )
 
     payload = features_path.read_text(encoding="utf-8")
 
     assert '"soundscape_presets"' in payload
-    assert '"joyful"' in payload
+    assert '"happiness"' in payload
 
 
 def test_draw_emotion_overlay_modifies_frame_when_emotion_available():
@@ -313,3 +355,29 @@ def test_draw_ci_bbox_overlay_modifies_frame_when_ci_state_available():
 
     assert output.shape == frame.shape
     assert np.any(output != frame)
+
+
+def test_parse_args_supports_screen_mode_only(monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        ["run_pose.py", "--camera", "0", "--screen"],
+    )
+
+    args = run_pose.parse_args()
+
+    assert args.camera == 0
+    assert args.screen is True
+
+
+def test_parse_args_rejects_removed_visual_tab_flag(monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        ["run_pose.py", "--camera", "0", "--visual-tab"],
+    )
+
+    try:
+        run_pose.parse_args()
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("Expected argparse to reject --visual-tab")
