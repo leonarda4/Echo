@@ -28,12 +28,29 @@ type LiveSoundscapePayload = {
 
 type LiveStatePayload = {
   updatedAt?: string;
+  timestampMs?: number | null;
   status?: string;
   calibrated?: boolean;
   classification?: EchoClassifierOutput | null;
   effort?: Partial<EchoClassifierOutput["point"]> | null;
   soundscape?: LiveSoundscapePayload | null;
 };
+
+type ShowcaseEmotionFrame = {
+  emotion: string;
+  phase: "emotion";
+  presetCount: number;
+  presetIndex: number;
+  timeRemainingMs: number;
+};
+
+type ShowcasePromptFrame = {
+  emotion: string;
+  phase: "prompt";
+  timeRemainingMs: number;
+};
+
+type ShowcaseFrame = ShowcaseEmotionFrame | ShowcasePromptFrame;
 
 type DisposableNode = {
   dispose?: () => void;
@@ -79,6 +96,34 @@ const TRANSPORT_BPM = 76;
 const START_DELAY = "+0.05";
 const LIVE_TIME_INFLUENCE_RANGE = { min: 0, max: 1.5 };
 const LIVE_INPUT_ACTIVE_STATUSES = new Set(["live", "waiting for pose"]);
+const LIVE_SAFE_GLITCH_DEFAULTS = {
+  amount: 0.18,
+  channelSplit: 0.1,
+  enabled: 1,
+  flash: 0,
+  sliceJitter: 0.18,
+  speed: 0.12,
+  stripeDensity: 0.16,
+} as const;
+const SHOWCASE_EMOTION_ORDER = [
+  "sadness",
+  "serenity",
+  "happiness",
+  "anger",
+  "fear",
+  "determination",
+] as const;
+const SHOWCASE_EMOTION_DURATION_MS = 10_000;
+const SHOWCASE_PROMPT_DURATION_MS = 5_000;
+const SHOWCASE_PROMPT_LABEL = "How do you feel now";
+const SHOWCASE_POINTS: Record<string, EchoClassifierOutput["point"]> = {
+  sadness: { weight: 0.18, ci: 0.78, time: 0.18, flow: 0.22 },
+  serenity: { weight: 0.12, ci: 0.16, time: 0.08, flow: 0.84 },
+  happiness: { weight: 0.46, ci: 0.22, time: 0.7, flow: 0.88 },
+  anger: { weight: 0.94, ci: 0.9, time: 0.96, flow: 0.12 },
+  fear: { weight: 0.66, ci: 0.86, time: 0.84, flow: 0.18 },
+  determination: { weight: 0.78, ci: 0.52, time: 0.68, flow: 0.34 },
+};
 const PAGE_STYLE = `
   html, body, #root {
     margin: 0;
@@ -150,16 +195,43 @@ function applyLivePointToPreset(
   classification: EchoClassifierOutput | null | undefined,
 ): PortablePreset {
   const point = coerceLivePoint(classification?.point);
-  // Zero the luminance flash channel instead of trying to probabilistically cap it.
+  const sourceGlitchParams = preset.glitch?.params ?? {};
+  const safeGlitch = {
+    type: "tear",
+    params: {
+      enabled: LIVE_SAFE_GLITCH_DEFAULTS.enabled,
+      amount: clamp(
+        Number(sourceGlitchParams.amount) || LIVE_SAFE_GLITCH_DEFAULTS.amount,
+        0.08,
+        LIVE_SAFE_GLITCH_DEFAULTS.amount,
+      ),
+      stripeDensity: clamp(
+        Number(sourceGlitchParams.stripeDensity) || LIVE_SAFE_GLITCH_DEFAULTS.stripeDensity,
+        0.08,
+        LIVE_SAFE_GLITCH_DEFAULTS.stripeDensity,
+      ),
+      sliceJitter: clamp(
+        Number(sourceGlitchParams.sliceJitter) || LIVE_SAFE_GLITCH_DEFAULTS.sliceJitter,
+        0.04,
+        LIVE_SAFE_GLITCH_DEFAULTS.sliceJitter,
+      ),
+      channelSplit: clamp(
+        Number(sourceGlitchParams.channelSplit) || LIVE_SAFE_GLITCH_DEFAULTS.channelSplit,
+        0.02,
+        LIVE_SAFE_GLITCH_DEFAULTS.channelSplit,
+      ),
+      // Keep luminance flashes disabled and cap temporal intensity to a subtle drift.
+      flash: LIVE_SAFE_GLITCH_DEFAULTS.flash,
+      speed: clamp(
+        Number(sourceGlitchParams.speed) || LIVE_SAFE_GLITCH_DEFAULTS.speed,
+        0.02,
+        LIVE_SAFE_GLITCH_DEFAULTS.speed,
+      ),
+    },
+  };
   const flashSafePreset: PortablePreset = {
     ...preset,
-    glitch: preset.glitch ? {
-      ...preset.glitch,
-      params: {
-        ...preset.glitch.params,
-        flash: 0,
-      },
-    } : preset.glitch,
+    glitch: safeGlitch,
   };
 
   if (!point) {
@@ -234,24 +306,161 @@ function buildFallbackClassification(
   };
 }
 
-function parseAudioEnabled(searchParams: URLSearchParams) {
-  const value = searchParams.get("audio");
+function createDisconnectedLiveState(): LiveStatePayload {
+  return {
+    updatedAt: new Date().toISOString(),
+    timestampMs: null,
+    status: "stopped",
+    calibrated: false,
+    classification: null,
+    effort: null,
+    soundscape: null,
+  };
+}
+
+function isDisconnectedLiveState(
+  liveState: LiveStatePayload | null | undefined,
+) {
+  return (
+    liveState?.status === "stopped"
+    && !liveState.classification
+    && !liveState.effort
+    && !liveState.soundscape
+  );
+}
+
+function parseShowcaseEnabled(searchParams: URLSearchParams) {
+  const value = searchParams.get("showcase");
   if (!value) {
-    return true;
+    return false;
   }
 
   const normalized = value.trim().toLowerCase();
   return !["0", "false", "off", "no"].includes(normalized);
 }
 
-function parseVisualEnabled(searchParams: URLSearchParams) {
-  const value = searchParams.get("visual");
-  if (!value) {
-    return true;
+function titleCaseEmotion(emotion: string) {
+  if (!emotion) {
+    return "";
   }
 
-  const normalized = value.trim().toLowerCase();
-  return !["0", "false", "off", "no"].includes(normalized);
+  return emotion.charAt(0).toUpperCase() + emotion.slice(1);
+}
+
+function getEmotionTab(
+  sourceTabsContent: PortableTabsContentPayload,
+  emotion: string,
+) {
+  const normalizedEmotion = emotion.trim().toLowerCase();
+  return sourceTabsContent.tabs.find((tab) => (
+    tab.name.trim().toLowerCase() === normalizedEmotion
+  ));
+}
+
+function buildShowcaseTabsContent(
+  sourceTabsContent: PortableTabsContentPayload,
+  emotion: string,
+  presetIndex: number,
+): PortableTabsContentPayload {
+  const tab = getEmotionTab(sourceTabsContent, emotion);
+  if (!tab || tab.presets.length === 0) {
+    return sourceTabsContent;
+  }
+
+  const clampedPresetIndex = clamp(presetIndex, 0, tab.presets.length - 1);
+
+  return {
+    ...sourceTabsContent,
+    tabs: [
+      {
+        ...tab,
+        presets: [tab.presets[clampedPresetIndex]],
+      },
+    ],
+  };
+}
+
+function buildShowcaseClassification(
+  emotion: string,
+): EchoClassifierOutput {
+  return {
+    emotion,
+    confidence: 1,
+    scores: { [emotion]: 1 },
+    point: SHOWCASE_POINTS[emotion],
+  };
+}
+
+function buildShowcaseLiveState(
+  frame: ShowcaseFrame,
+  elapsedMs: number,
+): LiveStatePayload {
+  if (frame.phase === "prompt") {
+    return {
+      updatedAt: new Date().toISOString(),
+      timestampMs: elapsedMs,
+      status: "stopped",
+      calibrated: true,
+      classification: null,
+      effort: null,
+      soundscape: null,
+    };
+  }
+
+  const classification = buildShowcaseClassification(frame.emotion);
+  return {
+    updatedAt: new Date().toISOString(),
+    timestampMs: elapsedMs,
+    status: "showcase",
+    calibrated: true,
+    classification,
+    effort: classification.point,
+    soundscape: {
+      emotion: frame.emotion,
+      soundscape: {
+        id: frame.emotion,
+        name: titleCaseEmotion(frame.emotion),
+      },
+    },
+  };
+}
+
+function resolveShowcaseFrame(
+  sourceTabsContent: PortableTabsContentPayload,
+  elapsedMs: number,
+): ShowcaseFrame {
+  const blockDurationMs = SHOWCASE_EMOTION_DURATION_MS + SHOWCASE_PROMPT_DURATION_MS;
+  const cycleDurationMs = SHOWCASE_EMOTION_ORDER.length * blockDurationMs;
+  const cycleOffsetMs = ((elapsedMs % cycleDurationMs) + cycleDurationMs) % cycleDurationMs;
+  const emotionIndex = Math.floor(cycleOffsetMs / blockDurationMs);
+  const blockOffsetMs = cycleOffsetMs % blockDurationMs;
+  const emotion = SHOWCASE_EMOTION_ORDER[emotionIndex];
+  const presetCount = Math.max(1, getEmotionTab(sourceTabsContent, emotion)?.presets.length ?? 1);
+
+  if (blockOffsetMs < SHOWCASE_EMOTION_DURATION_MS) {
+    const presetDurationMs = SHOWCASE_EMOTION_DURATION_MS / presetCount;
+    const presetIndex = Math.min(
+      presetCount - 1,
+      Math.floor(blockOffsetMs / presetDurationMs),
+    );
+    const nextPresetBoundaryMs = Math.min(
+      SHOWCASE_EMOTION_DURATION_MS,
+      Math.ceil((presetIndex + 1) * presetDurationMs),
+    );
+    return {
+      emotion,
+      phase: "emotion",
+      presetCount,
+      presetIndex,
+      timeRemainingMs: Math.max(1, nextPresetBoundaryMs - blockOffsetMs),
+    };
+  }
+
+  return {
+    emotion,
+    phase: "prompt",
+    timeRemainingMs: Math.max(1, blockDurationMs - blockOffsetMs),
+  };
 }
 
 function ramp(
@@ -1129,19 +1338,33 @@ function LiveScreenApp() {
   );
   const fallbackEmotion = searchParams.get("fallback") ?? DEFAULT_FALLBACK_EMOTION;
   const pixelRatioCap = Number(searchParams.get("pixelRatioCap") ?? "2");
-  const audioEnabled = parseAudioEnabled(searchParams);
-  const visualEnabled = parseVisualEnabled(searchParams);
+  const showcaseEnabled = parseShowcaseEnabled(searchParams);
   const soundControllerRef = useRef<LiveSoundController | null>(null);
+  const showcaseStartedAtRef = useRef(Date.now());
 
-  if (audioEnabled && !soundControllerRef.current) {
+  if (!soundControllerRef.current) {
     soundControllerRef.current = new LiveSoundController();
   }
 
   const [liveState, setLiveState] = useState<LiveStatePayload | null>(null);
+  const [showcaseElapsedMs, setShowcaseElapsedMs] = useState(0);
   const [audioMessage, setAudioMessage] = useState("Tap once to unlock audio");
-  const [audioVisible, setAudioVisible] = useState(audioEnabled);
+  const [audioVisible, setAudioVisible] = useState(true);
 
   useEffect(() => {
+    if (!showcaseEnabled) {
+      return;
+    }
+
+    showcaseStartedAtRef.current = Date.now();
+    setShowcaseElapsedMs(0);
+  }, [showcaseEnabled]);
+
+  useEffect(() => {
+    if (showcaseEnabled) {
+      return;
+    }
+
     let cancelled = false;
     let timer = 0;
 
@@ -1162,7 +1385,13 @@ function LiveScreenApp() {
           setLiveState(payload);
         }
       } catch {
-        // Keep the last rendered state until the next poll succeeds.
+        if (!cancelled) {
+          setLiveState((currentState) => (
+            isDisconnectedLiveState(currentState)
+              ? currentState
+              : createDisconnectedLiveState()
+          ));
+        }
       } finally {
         if (!cancelled) {
           timer = window.setTimeout(poll, LIVE_POLL_INTERVAL_MS);
@@ -1176,27 +1405,61 @@ function LiveScreenApp() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [showcaseEnabled]);
 
+  useEffect(() => (
+    () => {
+      soundControllerRef.current?.dispose();
+    }
+  ), []);
+
+  const showcaseFrame = useMemo(
+    () => (
+      showcaseEnabled
+        ? resolveShowcaseFrame(tabsContent, showcaseElapsedMs)
+        : null
+    ),
+    [showcaseElapsedMs, showcaseEnabled],
+  );
   useEffect(() => {
-    if (!audioEnabled) {
+    if (!showcaseEnabled || showcaseFrame == null) {
       return;
     }
 
-    return () => {
-      soundControllerRef.current?.dispose();
-    };
-  }, [audioEnabled]);
+    const timer = window.setTimeout(() => {
+      setShowcaseElapsedMs(Date.now() - showcaseStartedAtRef.current);
+    }, Math.max(40, showcaseFrame.timeRemainingMs + 16));
 
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [showcaseEnabled, showcaseFrame]);
+
+  const showcaseLiveState = useMemo(
+    () => (
+      showcaseFrame == null
+        ? null
+        : buildShowcaseLiveState(showcaseFrame, showcaseElapsedMs)
+    ),
+    [showcaseElapsedMs, showcaseFrame],
+  );
   const hasMotionInput = useMemo(
-    () => hasRenderableMotionInput(liveState),
-    [liveState],
+    () => (
+      showcaseEnabled
+        ? showcaseFrame?.phase === "emotion"
+        : hasRenderableMotionInput(liveState)
+    ),
+    [liveState, showcaseEnabled, showcaseFrame],
   );
   const fallbackClassification = useMemo(
     () => buildFallbackClassification(fallbackEmotion),
     [fallbackEmotion],
   );
   const effectiveClassification = useMemo<EchoClassifierOutput | null>(() => {
+    if (showcaseEnabled) {
+      return showcaseLiveState?.classification ?? null;
+    }
+
     if (!hasMotionInput) {
       return fallbackClassification;
     }
@@ -1225,13 +1488,16 @@ function LiveScreenApp() {
       scores: { [emotion]: 1 },
       point,
     };
-  }, [fallbackClassification, fallbackEmotion, hasMotionInput, liveState]);
+  }, [
+    fallbackClassification,
+    fallbackEmotion,
+    hasMotionInput,
+    liveState,
+    showcaseEnabled,
+    showcaseLiveState,
+  ]);
 
   const unlockAudio = async () => {
-    if (!audioEnabled) {
-      return;
-    }
-
     try {
       await soundControllerRef.current?.unlock();
       setAudioMessage("Audio ready");
@@ -1247,6 +1513,10 @@ function LiveScreenApp() {
   };
 
   const effectiveLiveState = useMemo<LiveStatePayload | null>(() => {
+    if (showcaseEnabled) {
+      return showcaseLiveState;
+    }
+
     if (liveState == null) {
       return effectiveClassification
         ? {
@@ -1261,26 +1531,38 @@ function LiveScreenApp() {
       classification: effectiveClassification,
       soundscape: hasMotionInput ? liveState.soundscape : null,
     };
-  }, [effectiveClassification, hasMotionInput, liveState]);
-  const showNoInputOverlay = !hasMotionInput;
-  const activeEmotionLabel = effectiveClassification?.emotion ?? DEFAULT_FALLBACK_EMOTION;
-  const activeSoundscapeLabel = hasMotionInput
-    ? liveState?.soundscape?.soundscape?.name ?? "live soundscape"
-    : `${fallbackEmotion} fallback`;
+  }, [
+    effectiveClassification,
+    hasMotionInput,
+    liveState,
+    showcaseEnabled,
+    showcaseLiveState,
+  ]);
+  const showcasePromptVisible = showcaseFrame?.phase === "prompt";
+  const showcaseVisualizerKey = showcaseFrame?.phase === "emotion"
+    ? `showcase-${showcaseFrame.emotion}-${showcaseFrame.presetIndex}`
+    : "live";
+  const visualizerTabsContent = useMemo(
+    () => {
+      if (showcaseFrame?.phase !== "emotion") {
+        return tabsContent;
+      }
+
+      return buildShowcaseTabsContent(
+        tabsContent,
+        showcaseFrame.emotion,
+        showcaseFrame.presetIndex,
+      );
+    },
+    [showcaseFrame],
+  );
+  const showNoInputOverlay = !showcaseEnabled && !hasMotionInput;
 
   useEffect(() => {
-    if (!audioEnabled) {
-      return;
-    }
-
     soundControllerRef.current?.applyState(effectiveLiveState);
-  }, [audioEnabled, effectiveLiveState]);
+  }, [effectiveLiveState]);
 
   useEffect(() => {
-    if (!audioEnabled) {
-      return;
-    }
-
     const onPointerDown = () => {
       void unlockAudio();
     };
@@ -1295,7 +1577,7 @@ function LiveScreenApp() {
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [audioEnabled, unlockAudio]);
+  }, [unlockAudio]);
 
   return (
     <div
@@ -1306,75 +1588,47 @@ function LiveScreenApp() {
         background: "#050505",
       }}
     >
-      {visualEnabled ? (
+      {!showcasePromptVisible ? (
         <EchoPresetFullscreenVisualizer
+          key={showcaseVisualizerKey}
+          avoidImmediateRepeat={!showcaseEnabled}
           classification={effectiveClassification}
           fallbackEmotion={fallbackEmotion}
           pixelRatioCap={Number.isFinite(pixelRatioCap) ? pixelRatioCap : 2}
-          selectionStrategy="random"
-          tabsContent={tabsContent}
+          selectionStrategy={showcaseEnabled ? "first" : "random"}
+          tabsContent={visualizerTabsContent}
           transformPreset={applyLivePointToPreset}
         />
-      ) : (
+      ) : null}
+      {showcasePromptVisible ? (
         <div
           style={{
             position: "absolute",
-            left: 16,
-            right: 16,
-            bottom: 16,
-            zIndex: 2,
+            inset: 0,
+            zIndex: 7,
             display: "flex",
-            justifyContent: "flex-start",
+            alignItems: "center",
+            justifyContent: "center",
             pointerEvents: "none",
+            padding: 24,
+            background: "#050505",
           }}
         >
           <div
             style={{
-              maxWidth: 360,
-              padding: "14px 16px",
-              borderRadius: 18,
-              border: "1px solid rgba(255, 255, 255, 0.14)",
-              background: "rgba(5, 5, 5, 0.58)",
               color: "#f5f0ea",
-              backdropFilter: "blur(12px)",
-              WebkitBackdropFilter: "blur(12px)",
+              fontSize: "clamp(28px, 5vw, 64px)",
+              fontWeight: 600,
+              letterSpacing: "0.12em",
+              textTransform: "uppercase",
+              textAlign: "center",
+              textShadow: "0 0 20px rgba(0, 0, 0, 0.32)",
             }}
           >
-            <div
-              style={{
-                fontSize: 10,
-                letterSpacing: "0.12em",
-                textTransform: "uppercase",
-                color: "rgba(245, 240, 234, 0.72)",
-                marginBottom: 8,
-              }}
-            >
-              Echo audio companion
-            </div>
-            <div
-              style={{
-                fontSize: 20,
-                fontWeight: 600,
-                letterSpacing: "0.04em",
-                textTransform: "capitalize",
-              }}
-            >
-              {activeEmotionLabel}
-            </div>
-            <div
-              style={{
-                marginTop: 6,
-                fontSize: 12,
-                letterSpacing: "0.08em",
-                textTransform: "uppercase",
-                color: "rgba(245, 240, 234, 0.72)",
-              }}
-            >
-              {activeSoundscapeLabel}
-            </div>
+            {SHOWCASE_PROMPT_LABEL}
           </div>
         </div>
-      )}
+      ) : null}
       {showNoInputOverlay ? (
         <div
           style={{
@@ -1395,21 +1649,24 @@ function LiveScreenApp() {
               border: "1px solid rgba(255, 255, 255, 0.14)",
               background: "rgba(5, 5, 5, 0.18)",
               color: "#f5f0ea",
-              fontSize: "clamp(40px, 8vw, 92px)",
+              fontSize: "clamp(24px, 4.8vw, 56px)",
               fontWeight: 700,
-              letterSpacing: "0.24em",
+              letterSpacing: "0.16em",
               textTransform: "uppercase",
               textAlign: "center",
+              lineHeight: 1.35,
               textShadow: "0 0 24px rgba(0, 0, 0, 0.4)",
               backdropFilter: "blur(12px)",
               WebkitBackdropFilter: "blur(12px)",
             }}
           >
             no input
+            <br />
+            we will continue shortly
           </div>
         </div>
       ) : null}
-      {audioEnabled && audioVisible ? (
+      {audioVisible ? (
         <button
           onClick={() => {
             void unlockAudio();

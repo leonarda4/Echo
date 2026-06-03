@@ -1004,6 +1004,29 @@ def _publish_live_screen_state(
     )
 
 
+def _run_showcase_mode(
+    *,
+    live_screen_host: str,
+    live_screen_port: int,
+) -> None:
+    live_screen_server = LiveScreenServer(
+        host=live_screen_host,
+        port=live_screen_port,
+        open_browser=True,
+        showcase_mode=True,
+    )
+    try:
+        live_screen_server.start()
+        print(f"Live screen: {live_screen_server.page_url}")
+        print("Showcase mode active. Press Ctrl-C to stop.")
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        print("Interrupted.")
+    finally:
+        live_screen_server.close()
+
+
 def run(
     video_path: Optional[Path] = None,
     camera_index: Optional[int] = None,
@@ -1014,11 +1037,18 @@ def run(
     show_graph: bool = False,
     display: bool = True,
     open_live_screen: bool = False,
-    live_screen_audio_companion: bool = False,
     live_screen_host: str = LIVE_SCREEN_DEFAULT_HOST,
     live_screen_port: int = LIVE_SCREEN_DEFAULT_PORT,
     auto_record_live: bool = True,
+    showcase_mode: bool = False,
 ) -> None:
+    if showcase_mode:
+        _run_showcase_mode(
+            live_screen_host=live_screen_host,
+            live_screen_port=live_screen_port,
+        )
+        return
+
     source = _resolve_input_source(video_path, camera_index)
     if source.file_path is not None and not source.file_path.exists():
         raise FileNotFoundError(f"Video not found: {source.file_path}")
@@ -1071,7 +1101,7 @@ def run(
             host=live_screen_host,
             port=live_screen_port,
             open_browser=open_live_screen,
-            open_audio_companion=live_screen_audio_companion,
+            showcase_mode=False,
         )
         if open_live_screen
         else None
@@ -1086,9 +1116,6 @@ def run(
         if live_screen_server is not None:
             live_screen_server.start()
             print(f"Live screen: {live_screen_server.page_url}")
-            print(f"Display-only screen: {live_screen_server.display_only_url}")
-            if live_screen_audio_companion:
-                print(f"Audio companion: {live_screen_server.audio_companion_url}")
         frame_idx = 0
         frame_bgr = first_frame_bgr
         with _create_pose_landmarker() as landmarker:
@@ -1273,12 +1300,11 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--screen-audio-companion",
+        "--showcase",
         action="store_true",
         help=(
-            "Open the local browser page in audio-only companion mode so the main "
-            "laptop keeps sound while another device can use ?audio=off as the "
-            "gradient display."
+            "Override live input with a looping localhost screen showcase that "
+            "cycles through every emotion, soundscape, and visual preset."
         ),
     )
     parser.add_argument(
@@ -1312,11 +1338,11 @@ def main() -> None:
         features_output_path=args.features_json,
         session_csv_output_path=args.session_csv,
         show_graph=args.graph,
-        open_live_screen=args.screen,
-        live_screen_audio_companion=args.screen_audio_companion,
+        open_live_screen=args.screen or args.showcase,
         live_screen_host=args.screen_host,
         live_screen_port=args.screen_port,
         auto_record_live=not args.no_record,
+        showcase_mode=args.showcase,
     )
 
 

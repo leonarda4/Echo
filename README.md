@@ -46,20 +46,15 @@ python3 -m modules.pose.run_pose --camera 0 --graph --screen --no-record
 
 That starts a small local server, opens `http://127.0.0.1:8765/echo-screen`, and drives one fullscreen page with the exact WebGL visual preset renderer plus the live soundscape. The only on-screen prompt is a one-time tap-to-unlock audio hint because browser autoplay is blocked by default.
 
-To keep sound on the main laptop while using another laptop as a remote gradient display, launch the local browser in audio-companion mode:
+To run a self-playing localhost showcase on that same page, overriding live input and cycling every emotion for 10 seconds followed by a 5 second `How do you feel now` prompt:
 
 ```bash
-python3 -m modules.pose.run_pose --camera 0 --graph --screen --screen-audio-companion
+python3 -m modules.pose.run_pose --showcase
 ```
 
-That auto-opens `http://127.0.0.1:8765/echo-screen?visual=off` on the main laptop so it can own the sound without mirroring the gradient. Then open the remote display with audio disabled:
+That mode launches the same `/echo-screen` experience, rotates through every emotion soundscape, steps through all visual presets inside each 10 second emotion window, and keeps looping until you stop it with `Ctrl-C`.
 
-```text
-Main laptop audio:  http://127.0.0.1:8765/echo-screen?visual=off
-Remote display: https://<ngrok-url>/echo-screen?audio=off
-```
-
-If you prefer to keep the full local gradient page, `--screen` by itself still opens the original combined visual-and-audio screen.
+`--screen` opens the original combined visual-and-audio screen.
 
 The CI overlay uses a gray reference box from the session's largest observed pose and a color live box for the current pose. Orange means the body is more contracted than the reference area, green means it is within the expected range, and cyan means it has expanded beyond that reference.
 

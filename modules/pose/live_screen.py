@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import json
+import subprocess
+import sys
 import threading
 import webbrowser
 from dataclasses import dataclass, field
@@ -80,6 +82,82 @@ def _load_live_screen_page() -> bytes:
     return Path(__file__).with_name("live_screen.html").read_bytes()
 
 
+def _reuse_existing_live_screen_tab(url: str) -> bool:
+    if sys.platform != "darwin":
+        return False
+
+    script = f"""
+set targetUrl to {json.dumps(url)}
+set livePath to {json.dumps(LIVE_SCREEN_PAGE_PATH)}
+
+on reuseChromeTab(targetUrl, livePath)
+  tell application "Google Chrome"
+    if not running then return false
+    repeat with w in windows
+      set tabIndex to 0
+      repeat with t in tabs of w
+        set tabIndex to tabIndex + 1
+        set tabUrl to URL of t
+        if tabUrl is not missing value and tabUrl contains livePath then
+          set URL of t to targetUrl
+          set active tab index of w to tabIndex
+          set index of w to 1
+          activate
+          return true
+        end if
+      end repeat
+    end repeat
+  end tell
+  return false
+end reuseChromeTab
+
+on reuseSafariTab(targetUrl, livePath)
+  tell application "Safari"
+    if not running then return false
+    repeat with w in windows
+      set tabIndex to 0
+      repeat with t in tabs of w
+        set tabIndex to tabIndex + 1
+        set tabUrl to URL of t
+        if tabUrl is not missing value and tabUrl contains livePath then
+          set current tab of w to t
+          set URL of t to targetUrl
+          set index of w to 1
+          activate
+          return true
+        end if
+      end repeat
+    end repeat
+  end tell
+  return false
+end reuseSafariTab
+
+if reuseChromeTab(targetUrl, livePath) then
+  return "reused"
+end if
+
+if reuseSafariTab(targetUrl, livePath) then
+  return "reused"
+end if
+
+return "missing"
+"""
+
+    try:
+        completed = subprocess.run(
+            ["osascript", "-"],
+            input=script,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+    except Exception:
+        return False
+
+    return completed.returncode == 0 and completed.stdout.strip() == "reused"
+
+
 def _create_request_handler(
     state_store: _LiveScreenStateStore,
     page_bytes: bytes,
@@ -116,8 +194,9 @@ class LiveScreenServer:
     host: str = LIVE_SCREEN_DEFAULT_HOST
     port: int = LIVE_SCREEN_DEFAULT_PORT
     open_browser: bool = True
-    open_audio_companion: bool = False
+    showcase_mode: bool = False
     publish_interval_ms: int = 100
+    shutdown_grace_seconds: float = 0.25
     _state_store: _LiveScreenStateStore = field(default_factory=_LiveScreenStateStore)
     _server: Optional[_LiveScreenHTTPServer] = None
     _thread: Optional[threading.Thread] = None
@@ -146,42 +225,27 @@ class LiveScreenServer:
             return
         self._browser_opened = True
         try:
-            webbrowser.open_new_tab(self.browser_url)
+            if _reuse_existing_live_screen_tab(self.page_url):
+                return
+            webbrowser.open(self.page_url, new=0)
         except Exception as exc:
             if not self._warned:
                 self._warned = True
-                print(f"Warning: failed to open live screen {self.browser_url}: {exc}")
+                print(f"Warning: failed to open live screen {self.page_url}: {exc}")
 
     @property
     def page_url(self) -> str:
         return self.build_page_url()
 
-    @property
-    def audio_companion_url(self) -> str:
-        return self.build_page_url(visual=False)
-
-    @property
-    def display_only_url(self) -> str:
-        return self.build_page_url(audio=False)
-
-    @property
-    def browser_url(self) -> str:
-        if self.open_audio_companion:
-            return self.audio_companion_url
-        return self.page_url
-
     def build_page_url(
         self,
         *,
-        audio: Optional[bool] = None,
-        visual: Optional[bool] = None,
+        showcase: Optional[bool] = None,
     ) -> str:
         host, port = self._resolved_address()
         query: dict[str, str] = {}
-        if audio is False:
-            query["audio"] = "off"
-        if visual is False:
-            query["visual"] = "off"
+        if showcase if showcase is not None else self.showcase_mode:
+            query["showcase"] = "1"
         query_string = f"?{urlencode(query)}" if query else ""
         return f"http://{host}:{port}{LIVE_SCREEN_PAGE_PATH}{query_string}"
 
@@ -226,6 +290,8 @@ class LiveScreenServer:
             return
 
         self._state_store.update(create_live_screen_state(status="stopped"))
+        if self.shutdown_grace_seconds > 0:
+            threading.Event().wait(self.shutdown_grace_seconds)
         self._server.shutdown()
         self._server.server_close()
         if self._thread is not None:

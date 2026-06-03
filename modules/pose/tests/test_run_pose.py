@@ -36,6 +36,23 @@ class _FakeExtractor:
         return self._ci_state
 
 
+class _FakeLiveScreenServer:
+    instances = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.started = False
+        self.closed = False
+        self.page_url = "http://127.0.0.1:8765/echo-screen?showcase=1"
+        type(self).instances.append(self)
+
+    def start(self):
+        self.started = True
+
+    def close(self):
+        self.closed = True
+
+
 def _single_frame_classifier():
     return run_pose.EmotionClassifier(
         window=1,
@@ -410,17 +427,46 @@ def test_parse_args_supports_no_record(monkeypatch):
     assert args.no_record is True
 
 
-def test_parse_args_supports_screen_audio_companion(monkeypatch):
+def test_parse_args_supports_showcase(monkeypatch):
     monkeypatch.setattr(
         "sys.argv",
-        ["run_pose.py", "--camera", "0", "--screen", "--screen-audio-companion"],
+        ["run_pose.py", "--showcase"],
     )
 
     args = run_pose.parse_args()
 
-    assert args.camera == 0
-    assert args.screen is True
-    assert args.screen_audio_companion is True
+    assert args.showcase is True
+
+
+def test_run_showcase_mode_starts_override_server_without_pose_capture(monkeypatch):
+    _FakeLiveScreenServer.instances.clear()
+    monkeypatch.setattr(run_pose, "LiveScreenServer", _FakeLiveScreenServer)
+    monkeypatch.setattr(
+        run_pose,
+        "_resolve_input_source",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("pose capture should be skipped")),
+    )
+
+    sleep_calls = {"count": 0}
+
+    def fake_sleep(_seconds):
+        sleep_calls["count"] += 1
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run_pose.time, "sleep", fake_sleep)
+
+    run_pose.run(
+        open_live_screen=False,
+        showcase_mode=True,
+    )
+
+    assert sleep_calls["count"] == 1
+    assert len(_FakeLiveScreenServer.instances) == 1
+    server = _FakeLiveScreenServer.instances[0]
+    assert server.started is True
+    assert server.closed is True
+    assert server.kwargs["showcase_mode"] is True
+    assert server.kwargs["open_browser"] is True
 
 
 def test_parse_args_rejects_removed_visual_tab_flag(monkeypatch):
@@ -435,3 +481,17 @@ def test_parse_args_rejects_removed_visual_tab_flag(monkeypatch):
         assert exc.code == 2
     else:
         raise AssertionError("Expected argparse to reject --visual-tab")
+
+
+def test_parse_args_rejects_removed_screen_audio_companion_flag(monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        ["run_pose.py", "--camera", "0", "--screen-audio-companion"],
+    )
+
+    try:
+        run_pose.parse_args()
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("Expected argparse to reject --screen-audio-companion")
