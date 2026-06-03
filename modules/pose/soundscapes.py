@@ -53,16 +53,16 @@ SOUNDSCAPE_DEFINITIONS = [
                 "id": "drone",
                 "label": "Drone",
                 "controls": [
-                    {"id": "attack", "label": "Attack", "min": 0.4, "max": 3.5, "step": 0.05, "default": 2, "unit": "seconds"},
-                    {"id": "release", "label": "Release", "min": 2, "max": 7, "step": 0.1, "default": 4.5, "unit": "seconds"},
-                    {"id": "depth", "label": "Depth", "min": -30, "max": -12, "step": 1, "default": -20, "unit": "db"},
+                    {"id": "attack", "label": "Attack", "min": 0.25, "max": 1.8, "step": 0.05, "default": 0.9, "unit": "seconds"},
+                    {"id": "release", "label": "Release", "min": 2, "max": 6.5, "step": 0.1, "default": 4.2, "unit": "seconds"},
+                    {"id": "depth", "label": "Depth", "min": -24, "max": -10, "step": 1, "default": -16, "unit": "db"},
                 ],
             },
             {
                 "id": "motion",
                 "label": "Motion",
                 "controls": [
-                    {"id": "attack", "label": "Attack", "min": 0.05, "max": 1.2, "step": 0.01, "default": 0.35, "unit": "seconds"},
+                    {"id": "attack", "label": "Attack", "min": 0.05, "max": 0.45, "step": 0.01, "default": 0.18, "unit": "seconds"},
                     {"id": "echo", "label": "Echo", "min": 0.05, "max": 0.6, "step": 0.01, "default": 0.28, "unit": "percent"},
                     {"id": "trail", "label": "Trail", "min": 0.05, "max": 0.6, "step": 0.01, "default": 0.25, "unit": "percent"},
                 ],

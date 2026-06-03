@@ -10,7 +10,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Mapping, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 LIVE_SCREEN_PAGE_PATH = "/echo-screen"
 LIVE_SCREEN_STATE_PATH = "/api/echo-screen-state"
@@ -116,6 +116,7 @@ class LiveScreenServer:
     host: str = LIVE_SCREEN_DEFAULT_HOST
     port: int = LIVE_SCREEN_DEFAULT_PORT
     open_browser: bool = True
+    open_audio_companion: bool = False
     publish_interval_ms: int = 100
     _state_store: _LiveScreenStateStore = field(default_factory=_LiveScreenStateStore)
     _server: Optional[_LiveScreenHTTPServer] = None
@@ -145,16 +146,44 @@ class LiveScreenServer:
             return
         self._browser_opened = True
         try:
-            webbrowser.open_new_tab(self.page_url)
+            webbrowser.open_new_tab(self.browser_url)
         except Exception as exc:
             if not self._warned:
                 self._warned = True
-                print(f"Warning: failed to open live screen {self.page_url}: {exc}")
+                print(f"Warning: failed to open live screen {self.browser_url}: {exc}")
 
     @property
     def page_url(self) -> str:
+        return self.build_page_url()
+
+    @property
+    def audio_companion_url(self) -> str:
+        return self.build_page_url(visual=False)
+
+    @property
+    def display_only_url(self) -> str:
+        return self.build_page_url(audio=False)
+
+    @property
+    def browser_url(self) -> str:
+        if self.open_audio_companion:
+            return self.audio_companion_url
+        return self.page_url
+
+    def build_page_url(
+        self,
+        *,
+        audio: Optional[bool] = None,
+        visual: Optional[bool] = None,
+    ) -> str:
         host, port = self._resolved_address()
-        return f"http://{host}:{port}{LIVE_SCREEN_PAGE_PATH}"
+        query: dict[str, str] = {}
+        if audio is False:
+            query["audio"] = "off"
+        if visual is False:
+            query["visual"] = "off"
+        query_string = f"?{urlencode(query)}" if query else ""
+        return f"http://{host}:{port}{LIVE_SCREEN_PAGE_PATH}{query_string}"
 
     @property
     def state_url(self) -> str:

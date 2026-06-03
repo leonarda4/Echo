@@ -73,11 +73,12 @@ type SessionHandle = {
 const tabsContent = tabsContentData as PortableTabsContentPayload;
 const LIVE_STATE_ENDPOINT = "/api/echo-screen-state";
 const LIVE_POLL_INTERVAL_MS = 120;
+const LIVE_INPUT_STALE_MS = 1000;
+const DEFAULT_FALLBACK_EMOTION = "serenity";
 const TRANSPORT_BPM = 76;
 const START_DELAY = "+0.05";
-const LIVE_MOVEMENT_SPEED_RANGE = { min: 0, max: 2.5 };
 const LIVE_TIME_INFLUENCE_RANGE = { min: 0, max: 1.5 };
-const LIVE_GRADIENT_SCALE_RANGE = { min: 0.25, max: 2.5 };
+const LIVE_INPUT_ACTIVE_STATUSES = new Set(["live", "waiting for pose"]);
 const PAGE_STYLE = `
   html, body, #root {
     margin: 0;
@@ -149,35 +150,37 @@ function applyLivePointToPreset(
   classification: EchoClassifierOutput | null | undefined,
 ): PortablePreset {
   const point = coerceLivePoint(classification?.point);
+  // Zero the luminance flash channel instead of trying to probabilistically cap it.
+  const flashSafePreset: PortablePreset = {
+    ...preset,
+    glitch: preset.glitch ? {
+      ...preset.glitch,
+      params: {
+        ...preset.glitch.params,
+        flash: 0,
+      },
+    } : preset.glitch,
+  };
+
   if (!point) {
-    return preset;
+    return flashSafePreset;
   }
 
-  const movementSpeedTarget = mapUnitToRange(
-    point.weight,
-    LIVE_MOVEMENT_SPEED_RANGE.min,
-    LIVE_MOVEMENT_SPEED_RANGE.max,
-  );
   const timeInfluenceTarget = mapUnitToRange(
     point.time,
     LIVE_TIME_INFLUENCE_RANGE.min,
     LIVE_TIME_INFLUENCE_RANGE.max,
   );
-  const gradientScaleTarget = mapUnitToRange(
-    point.ci,
-    LIVE_GRADIENT_SCALE_RANGE.min,
-    LIVE_GRADIENT_SCALE_RANGE.max,
-  );
 
   return {
-    ...preset,
+    ...flashSafePreset,
     noise: {
-      ...preset.noise,
+      ...flashSafePreset.noise,
       params: {
-        ...preset.noise.params,
+        ...flashSafePreset.noise.params,
         timeInfluence: clamp(
           blendToward(
-            preset.noise.params.timeInfluence,
+            flashSafePreset.noise.params.timeInfluence,
             timeInfluenceTarget,
             0.75,
           ),
@@ -186,31 +189,69 @@ function applyLivePointToPreset(
         ),
       },
     },
-    gradient: {
-      ...preset.gradient,
-      params: {
-        ...preset.gradient.params,
-        movementSpeed: clamp(
-          blendToward(
-            preset.gradient.params.movementSpeed,
-            movementSpeedTarget,
-            0.8,
-          ),
-          LIVE_MOVEMENT_SPEED_RANGE.min,
-          LIVE_MOVEMENT_SPEED_RANGE.max,
-        ),
-        gradientScale: clamp(
-          blendToward(
-            preset.gradient.params.gradientScale,
-            gradientScaleTarget,
-            0.7,
-          ),
-          LIVE_GRADIENT_SCALE_RANGE.min,
-          LIVE_GRADIENT_SCALE_RANGE.max,
-        ),
-      },
-    },
   };
+}
+
+function hasFreshLiveInput(
+  liveState: LiveStatePayload | null | undefined,
+) {
+  if (!liveState) {
+    return false;
+  }
+
+  const status = String(liveState.status ?? "").trim().toLowerCase();
+  if (!LIVE_INPUT_ACTIVE_STATUSES.has(status)) {
+    return false;
+  }
+
+  const updatedAtMs = Date.parse(String(liveState.updatedAt ?? ""));
+  if (!Number.isFinite(updatedAtMs)) {
+    return false;
+  }
+
+  return Date.now() - updatedAtMs <= LIVE_INPUT_STALE_MS;
+}
+
+function hasRenderableMotionInput(
+  liveState: LiveStatePayload | null | undefined,
+) {
+  if (!hasFreshLiveInput(liveState)) {
+    return false;
+  }
+
+  return Boolean(
+    coerceLivePoint(liveState?.classification?.point ?? liveState?.effort),
+  );
+}
+
+function buildFallbackClassification(
+  emotion: string,
+): EchoClassifierOutput {
+  return {
+    emotion,
+    confidence: 0,
+    scores: { [emotion]: 1 },
+  };
+}
+
+function parseAudioEnabled(searchParams: URLSearchParams) {
+  const value = searchParams.get("audio");
+  if (!value) {
+    return true;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(normalized);
+}
+
+function parseVisualEnabled(searchParams: URLSearchParams) {
+  const value = searchParams.get("visual");
+  if (!value) {
+    return true;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  return !["0", "false", "off", "no"].includes(normalized);
 }
 
 function ramp(
@@ -491,7 +532,7 @@ function buildSerenity(destination: Tone.ToneAudioNode): SessionHandle {
     new Tone.PolySynth(Tone.Synth, {
       oscillator: { type: "sine" },
       envelope: { attack: 2, decay: 1, sustain: 0.8, release: 4.5 },
-      volume: -20,
+      volume: -15,
     }).connect(dronePart.gate),
   );
 
@@ -499,7 +540,7 @@ function buildSerenity(destination: Tone.ToneAudioNode): SessionHandle {
     new Tone.PolySynth(Tone.Synth, {
       oscillator: { type: "triangle" },
       envelope: { attack: 0.35, decay: 0.2, sustain: 0.3, release: 2.2 },
-      volume: -23,
+      volume: -18,
     }).connect(motionPart.gate),
   );
 
@@ -525,7 +566,7 @@ function buildSerenity(destination: Tone.ToneAudioNode): SessionHandle {
     if (!dronePart.enabled) {
       return;
     }
-    drone.triggerAttackRelease(droneChords[droneStep % droneChords.length], "3m", time, 0.45);
+    drone.triggerAttackRelease(droneChords[droneStep % droneChords.length], "3m", time, 0.58);
     droneStep += 1;
   });
 
@@ -533,7 +574,7 @@ function buildSerenity(destination: Tone.ToneAudioNode): SessionHandle {
     if (!motionPart.enabled) {
       return;
     }
-    motion.triggerAttackRelease(motionNotes[motionStep % motionNotes.length], "1n", time, 0.34);
+    motion.triggerAttackRelease(motionNotes[motionStep % motionNotes.length], "1n", time, 0.46);
     motionStep += 1;
   });
 
@@ -963,14 +1004,26 @@ class LiveSoundController {
       return;
     }
 
-    if (this.activeSoundId !== soundId) {
+    let resolvedSoundId = soundId;
+    let builder = SOUND_BUILDERS[resolvedSoundId];
+    if (!builder) {
+      const fallbackSoundId = classification.emotion.trim().toLowerCase();
+      builder = SOUND_BUILDERS[fallbackSoundId];
+      resolvedSoundId = fallbackSoundId;
+    }
+
+    if (!builder) {
       this.stopActiveSession();
-      const builder = SOUND_BUILDERS[soundId];
-      if (!builder || !this.masterOutput) {
+      return;
+    }
+
+    if (this.activeSoundId !== resolvedSoundId) {
+      this.stopActiveSession();
+      if (!this.masterOutput) {
         return;
       }
       this.activeSession = builder(this.masterOutput);
-      this.activeSoundId = soundId;
+      this.activeSoundId = resolvedSoundId;
     }
 
     if (!this.activeSession) {
@@ -1074,17 +1127,19 @@ function LiveScreenApp() {
     () => new URLSearchParams(window.location.search),
     [],
   );
-  const fallbackEmotion = searchParams.get("fallback") ?? "happiness";
+  const fallbackEmotion = searchParams.get("fallback") ?? DEFAULT_FALLBACK_EMOTION;
   const pixelRatioCap = Number(searchParams.get("pixelRatioCap") ?? "2");
+  const audioEnabled = parseAudioEnabled(searchParams);
+  const visualEnabled = parseVisualEnabled(searchParams);
   const soundControllerRef = useRef<LiveSoundController | null>(null);
 
-  if (!soundControllerRef.current) {
+  if (audioEnabled && !soundControllerRef.current) {
     soundControllerRef.current = new LiveSoundController();
   }
 
   const [liveState, setLiveState] = useState<LiveStatePayload | null>(null);
   const [audioMessage, setAudioMessage] = useState("Tap once to unlock audio");
-  const [audioVisible, setAudioVisible] = useState(true);
+  const [audioVisible, setAudioVisible] = useState(audioEnabled);
 
   useEffect(() => {
     let cancelled = false;
@@ -1092,7 +1147,12 @@ function LiveScreenApp() {
 
     const poll = async () => {
       try {
-        const response = await fetch(LIVE_STATE_ENDPOINT, { cache: "no-store" });
+        const response = await fetch(LIVE_STATE_ENDPOINT, {
+          cache: "no-store",
+          headers: {
+            "ngrok-skip-browser-warning": "1",
+          },
+        });
         if (!response.ok) {
           throw new Error(`Live state request failed with ${response.status}.`);
         }
@@ -1119,12 +1179,28 @@ function LiveScreenApp() {
   }, []);
 
   useEffect(() => {
+    if (!audioEnabled) {
+      return;
+    }
+
     return () => {
       soundControllerRef.current?.dispose();
     };
-  }, []);
+  }, [audioEnabled]);
 
+  const hasMotionInput = useMemo(
+    () => hasRenderableMotionInput(liveState),
+    [liveState],
+  );
+  const fallbackClassification = useMemo(
+    () => buildFallbackClassification(fallbackEmotion),
+    [fallbackEmotion],
+  );
   const effectiveClassification = useMemo<EchoClassifierOutput | null>(() => {
+    if (!hasMotionInput) {
+      return fallbackClassification;
+    }
+
     const point = coerceLivePoint(
       liveState?.classification?.point ?? liveState?.effort,
     );
@@ -1149,9 +1225,13 @@ function LiveScreenApp() {
       scores: { [emotion]: 1 },
       point,
     };
-  }, [fallbackEmotion, liveState]);
+  }, [fallbackClassification, fallbackEmotion, hasMotionInput, liveState]);
 
   const unlockAudio = async () => {
+    if (!audioEnabled) {
+      return;
+    }
+
     try {
       await soundControllerRef.current?.unlock();
       setAudioMessage("Audio ready");
@@ -1167,21 +1247,40 @@ function LiveScreenApp() {
   };
 
   const effectiveLiveState = useMemo<LiveStatePayload | null>(() => {
-    if (!effectiveClassification) {
-      return liveState;
+    if (liveState == null) {
+      return effectiveClassification
+        ? {
+            classification: effectiveClassification,
+            soundscape: null,
+          }
+        : null;
     }
 
     return {
       ...liveState,
       classification: effectiveClassification,
+      soundscape: hasMotionInput ? liveState.soundscape : null,
     };
-  }, [effectiveClassification, liveState]);
+  }, [effectiveClassification, hasMotionInput, liveState]);
+  const showNoInputOverlay = !hasMotionInput;
+  const activeEmotionLabel = effectiveClassification?.emotion ?? DEFAULT_FALLBACK_EMOTION;
+  const activeSoundscapeLabel = hasMotionInput
+    ? liveState?.soundscape?.soundscape?.name ?? "live soundscape"
+    : `${fallbackEmotion} fallback`;
 
   useEffect(() => {
+    if (!audioEnabled) {
+      return;
+    }
+
     soundControllerRef.current?.applyState(effectiveLiveState);
-  }, [effectiveLiveState]);
+  }, [audioEnabled, effectiveLiveState]);
 
   useEffect(() => {
+    if (!audioEnabled) {
+      return;
+    }
+
     const onPointerDown = () => {
       void unlockAudio();
     };
@@ -1196,7 +1295,7 @@ function LiveScreenApp() {
       window.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [unlockAudio]);
+  }, [audioEnabled, unlockAudio]);
 
   return (
     <div
@@ -1207,15 +1306,110 @@ function LiveScreenApp() {
         background: "#050505",
       }}
     >
-      <EchoPresetFullscreenVisualizer
-        classification={effectiveClassification}
-        fallbackEmotion={fallbackEmotion}
-        pixelRatioCap={Number.isFinite(pixelRatioCap) ? pixelRatioCap : 2}
-        selectionStrategy="random"
-        tabsContent={tabsContent}
-        transformPreset={applyLivePointToPreset}
-      />
-      {audioVisible ? (
+      {visualEnabled ? (
+        <EchoPresetFullscreenVisualizer
+          classification={effectiveClassification}
+          fallbackEmotion={fallbackEmotion}
+          pixelRatioCap={Number.isFinite(pixelRatioCap) ? pixelRatioCap : 2}
+          selectionStrategy="random"
+          tabsContent={tabsContent}
+          transformPreset={applyLivePointToPreset}
+        />
+      ) : (
+        <div
+          style={{
+            position: "absolute",
+            left: 16,
+            right: 16,
+            bottom: 16,
+            zIndex: 2,
+            display: "flex",
+            justifyContent: "flex-start",
+            pointerEvents: "none",
+          }}
+        >
+          <div
+            style={{
+              maxWidth: 360,
+              padding: "14px 16px",
+              borderRadius: 18,
+              border: "1px solid rgba(255, 255, 255, 0.14)",
+              background: "rgba(5, 5, 5, 0.58)",
+              color: "#f5f0ea",
+              backdropFilter: "blur(12px)",
+              WebkitBackdropFilter: "blur(12px)",
+            }}
+          >
+            <div
+              style={{
+                fontSize: 10,
+                letterSpacing: "0.12em",
+                textTransform: "uppercase",
+                color: "rgba(245, 240, 234, 0.72)",
+                marginBottom: 8,
+              }}
+            >
+              Echo audio companion
+            </div>
+            <div
+              style={{
+                fontSize: 20,
+                fontWeight: 600,
+                letterSpacing: "0.04em",
+                textTransform: "capitalize",
+              }}
+            >
+              {activeEmotionLabel}
+            </div>
+            <div
+              style={{
+                marginTop: 6,
+                fontSize: 12,
+                letterSpacing: "0.08em",
+                textTransform: "uppercase",
+                color: "rgba(245, 240, 234, 0.72)",
+              }}
+            >
+              {activeSoundscapeLabel}
+            </div>
+          </div>
+        </div>
+      )}
+      {showNoInputOverlay ? (
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            zIndex: 8,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            pointerEvents: "none",
+            padding: 24,
+          }}
+        >
+          <div
+            style={{
+              padding: "24px 32px",
+              borderRadius: 24,
+              border: "1px solid rgba(255, 255, 255, 0.14)",
+              background: "rgba(5, 5, 5, 0.18)",
+              color: "#f5f0ea",
+              fontSize: "clamp(40px, 8vw, 92px)",
+              fontWeight: 700,
+              letterSpacing: "0.24em",
+              textTransform: "uppercase",
+              textAlign: "center",
+              textShadow: "0 0 24px rgba(0, 0, 0, 0.4)",
+              backdropFilter: "blur(12px)",
+              WebkitBackdropFilter: "blur(12px)",
+            }}
+          >
+            no input
+          </div>
+        </div>
+      ) : null}
+      {audioEnabled && audioVisible ? (
         <button
           onClick={() => {
             void unlockAudio();

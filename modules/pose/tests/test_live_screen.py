@@ -7,6 +7,7 @@ from modules.pose.live_screen import (
     build_live_screen_payload,
 )
 
+
 def test_live_screen_server_serves_page_and_latest_state():
     payload = build_live_screen_payload(
         1400,
@@ -37,6 +38,18 @@ def test_live_screen_server_serves_page_and_latest_state():
         assert state["classification"]["emotion"] == "happiness"
         assert state["soundscape"]["soundscape"]["id"] == "happiness"
         assert "previewImage" not in state
+    finally:
+        server.close()
+
+
+def test_live_screen_server_exposes_split_screen_urls():
+    server = LiveScreenServer(port=0, open_browser=False, open_audio_companion=True)
+    server.start()
+    try:
+        assert server.page_url.endswith("/echo-screen")
+        assert server.display_only_url.endswith("/echo-screen?audio=off")
+        assert server.audio_companion_url.endswith("/echo-screen?visual=off")
+        assert server.browser_url == server.audio_companion_url
     finally:
         server.close()
 

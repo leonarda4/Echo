@@ -504,11 +504,14 @@ class LMAExtractor:
 
         vis_mask = np.array([p.visibility > 0.5 for p in points], dtype=bool)
 
-        # 1. Kalman-smoothed pixel positions
+        # 1. Kalman-smoothed pixel positions for motion features.
         curr_xy = np.zeros((33, 2), dtype=np.float32)
+        raw_xy = np.zeros((33, 2), dtype=np.float32)
         for i, p in enumerate(points):
             x_px = p.x * self.frame_width
             y_px = p.y * self.frame_height
+            raw_xy[i, 0] = x_px
+            raw_xy[i, 1] = y_px
             self._kalman_x[i], self._kalman_px[i] = _kalman_filter_scalar(
                 self._kalman_x[i], self._kalman_px[i], x_px, q=0.001, r=0.1
             )
@@ -518,7 +521,7 @@ class LMAExtractor:
             curr_xy[i, 0] = self._kalman_x[i]
             curr_xy[i, 1] = self._kalman_y[i]
 
-        body_box = _compute_body_box(curr_xy, vis_mask)
+        body_box = _compute_body_box(raw_xy, vis_mask)
         self._body_box = body_box
 
         # 2. Body-size normalisation factor (Guo et al. 2022)

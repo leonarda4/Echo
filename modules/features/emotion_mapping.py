@@ -78,8 +78,8 @@ SUMMARISATION_WEIGHTS: Dict[str, Tuple[float, float]] = {
     "serenity": (0.80, 0.20),
     "happiness": (0.65, 0.35),
     "anger": (0.20, 0.80),
-    "fear": (0.40, 0.60),
-    "determination": (0.40, 0.60),
+    "fear": (0.60, 0.40),
+    "determination": (0.60, 0.40),
 }
 PEAK_PERCENTILE = 90
 

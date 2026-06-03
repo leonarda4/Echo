@@ -41,6 +41,12 @@ GRAPH_LABELS = {
     "time": "Time",
     "flow": "Flow",
 }
+GRAPH_FIXED_BOUNDS = {
+    "weight": (0.0, 1.0),
+    "ci": (0.0, 1.0),
+    "time": (0.0, 1.0),
+    "flow": (0.0, 1.0),
+}
 GRAPH_COLORS = {
     "weight": (90, 100, 255),
     "ci": (190, 120, 255),
@@ -240,9 +246,11 @@ def _resolve_output_paths(
     output_path: Optional[Path],
     features_output_path: Optional[Path],
     session_csv_output_path: Optional[Path],
+    auto_record_live: bool = True,
 ) -> tuple[Optional[Path], Optional[Path], Optional[Path]]:
     if source.is_live:
-        output_path = output_path or _default_live_output_path()
+        if output_path is None and auto_record_live:
+            output_path = _default_live_output_path()
         if output_path is not None and features_output_path is None:
             features_output_path = output_path.with_name(f"{output_path.stem}_features.json")
         if output_path is not None and session_csv_output_path is None:
@@ -365,6 +373,13 @@ def _series_bounds(values: list[float]) -> tuple[float, float]:
         return low - padding, high + padding
     padding = max((high - low) * 0.08, 1e-3)
     return low - padding, high + padding
+
+
+def _graph_bounds(key: str, values: list[float]) -> tuple[float, float]:
+    fixed_bounds = GRAPH_FIXED_BOUNDS.get(key)
+    if fixed_bounds is not None:
+        return fixed_bounds
+    return _series_bounds(values)
 
 
 def _classify_emotion(
@@ -811,7 +826,7 @@ def _draw_graph_panel(
     )
     cv2.putText(
         panel,
-        f"Window: last {GRAPH_WINDOW_MS / 1000:.0f}s",
+        f"Window: last {GRAPH_WINDOW_MS / 1000:.0f}s  Scale: fixed 0..1",
         (20, 84),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.5,
@@ -850,7 +865,7 @@ def _draw_graph_panel(
             for ts, value in graph_history[key]
             if value is not None and ts >= window_start
         ]
-        low, high = _series_bounds(values)
+        low, high = _graph_bounds(key, values)
         span = max(high - low, 1e-9)
 
         cv2.rectangle(panel, (tile_left, tile_top), (tile_right, tile_bottom), GRAPH_GRID, 1)
@@ -999,8 +1014,10 @@ def run(
     show_graph: bool = False,
     display: bool = True,
     open_live_screen: bool = False,
+    live_screen_audio_companion: bool = False,
     live_screen_host: str = LIVE_SCREEN_DEFAULT_HOST,
     live_screen_port: int = LIVE_SCREEN_DEFAULT_PORT,
+    auto_record_live: bool = True,
 ) -> None:
     source = _resolve_input_source(video_path, camera_index)
     if source.file_path is not None and not source.file_path.exists():
@@ -1019,6 +1036,7 @@ def run(
         output_path,
         features_output_path,
         session_csv_output_path,
+        auto_record_live=auto_record_live,
     )
     writer = None
     if out_path is not None:
@@ -1053,6 +1071,7 @@ def run(
             host=live_screen_host,
             port=live_screen_port,
             open_browser=open_live_screen,
+            open_audio_companion=live_screen_audio_companion,
         )
         if open_live_screen
         else None
@@ -1067,6 +1086,9 @@ def run(
         if live_screen_server is not None:
             live_screen_server.start()
             print(f"Live screen: {live_screen_server.page_url}")
+            print(f"Display-only screen: {live_screen_server.display_only_url}")
+            if live_screen_audio_companion:
+                print(f"Audio companion: {live_screen_server.audio_companion_url}")
         frame_idx = 0
         frame_bgr = first_frame_bgr
         with _create_pose_landmarker() as landmarker:
@@ -1214,6 +1236,15 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--no-record",
+        action="store_true",
+        help=(
+            "Disable automatic recording for live camera input. "
+            "Preview and --screen still run, but no default video/JSON/CSV "
+            "outputs are created unless you pass explicit output paths."
+        ),
+    )
+    parser.add_argument(
         "--features-json",
         type=Path,
         default=None,
@@ -1239,6 +1270,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Launch Echo's built-in browser screen for emotion, motion, and sound, "
             "and open it automatically."
+        ),
+    )
+    parser.add_argument(
+        "--screen-audio-companion",
+        action="store_true",
+        help=(
+            "Open the local browser page in audio-only companion mode so the main "
+            "laptop keeps sound while another device can use ?audio=off as the "
+            "gradient display."
         ),
     )
     parser.add_argument(
@@ -1273,8 +1313,10 @@ def main() -> None:
         session_csv_output_path=args.session_csv,
         show_graph=args.graph,
         open_live_screen=args.screen,
+        live_screen_audio_companion=args.screen_audio_companion,
         live_screen_host=args.screen_host,
         live_screen_port=args.screen_port,
+        auto_record_live=not args.no_record,
     )
 
 

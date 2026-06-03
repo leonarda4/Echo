@@ -107,6 +107,13 @@ def test_graph_panel_only_tracks_core_signals():
     assert run_pose.GRAPH_KEYS == ("weight", "ci", "time", "flow")
 
 
+def test_graph_panel_uses_fixed_unit_bounds_for_core_signals():
+    assert run_pose._graph_bounds("weight", [0.49, 0.51]) == (0.0, 1.0)
+    assert run_pose._graph_bounds("ci", [0.1, 0.9]) == (0.0, 1.0)
+    assert run_pose._graph_bounds("time", [0.2, 0.25]) == (0.0, 1.0)
+    assert run_pose._graph_bounds("flow", [0.6, 0.61]) == (0.0, 1.0)
+
+
 def test_classify_emotion_uses_windowed_classifier_when_provided():
     classifier = _single_frame_classifier()
     expected_classifier = _single_frame_classifier()
@@ -282,6 +289,27 @@ def test_resolve_output_paths_defaults_live_session_to_next_recording_bundle(tmp
     assert session_csv_path == tmp_path / "camera_pose4_session.csv"
 
 
+def test_resolve_output_paths_skips_default_live_recording_when_disabled():
+    source = run_pose.InputSource(
+        capture_target=0,
+        label="camera:0",
+        file_path=None,
+        is_live=True,
+    )
+
+    output_path, features_path, session_csv_path = run_pose._resolve_output_paths(
+        source,
+        output_path=None,
+        features_output_path=None,
+        session_csv_output_path=None,
+        auto_record_live=False,
+    )
+
+    assert output_path is None
+    assert features_path is None
+    assert session_csv_path is None
+
+
 def test_write_features_json_includes_soundscape_presets(tmp_path):
     features_path = tmp_path / "features.json"
     source = run_pose.InputSource(
@@ -367,6 +395,32 @@ def test_parse_args_supports_screen_mode_only(monkeypatch):
 
     assert args.camera == 0
     assert args.screen is True
+
+
+def test_parse_args_supports_no_record(monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        ["run_pose.py", "--camera", "0", "--screen", "--no-record"],
+    )
+
+    args = run_pose.parse_args()
+
+    assert args.camera == 0
+    assert args.screen is True
+    assert args.no_record is True
+
+
+def test_parse_args_supports_screen_audio_companion(monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        ["run_pose.py", "--camera", "0", "--screen", "--screen-audio-companion"],
+    )
+
+    args = run_pose.parse_args()
+
+    assert args.camera == 0
+    assert args.screen is True
+    assert args.screen_audio_companion is True
 
 
 def test_parse_args_rejects_removed_visual_tab_flag(monkeypatch):
