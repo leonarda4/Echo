@@ -8,6 +8,9 @@ Offline movement analysis prototype built around MediaPipe pose tracking and a f
 - `modules/features/extractor.py`: computes normalized `weight`, `time`, `space`, and `flow` signals from pose landmarks.
 - `modules/features/tests/test_extractor.py`: regression tests for the feature extractor.
 
+## How it works
+<img width="1920" height="1080" alt="system-architecture-3" src="https://github.com/user-attachments/assets/0122ecc9-112b-4fed-88a9-518d793372c6" />
+
 ## Setup
 
 ```bash
